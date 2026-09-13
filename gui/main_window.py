@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 from urllib.parse import urlparse
 from uuid import uuid4
 
@@ -16,6 +17,7 @@ from PyQt6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QPushButton,
     QSizePolicy,
@@ -45,6 +47,7 @@ from llm.openai_compatible import fetch_available_models
 from llm.model_sync import ModelRefreshResult, refresh_model_provider
 from gui.view_model import ChatMessage, RunSummary, WorkbenchViewModel
 from gui.memory_graph import MemoryGraphPanel
+from gui.skills_dialog import SkillChip, SkillPickerDialog
 from gui.theme import WORKBENCH_QSS, apply_workbench_theme, fluent_icon
 from gui.widgets import (
     AnimatedGradientFrame,
@@ -54,6 +57,9 @@ from gui.widgets import (
     ExecutionStepWidget,
 )
 from agent.service import ChatRunResult, ChatService
+from skills.catalog import SkillCatalog, SkillRecord
+from skills.runtime import SkillExecutionError, SkillRuntime
+from skills.state import SkillState
 
 
 THINKING_MESSAGE = "管家正在思考问题..."
@@ -79,10 +85,22 @@ class ChatWorker(QThread):
     approval_required = pyqtSignal(object)
     failed = pyqtSignal(str)
     progress = pyqtSignal(str)
+    after_skill_hook_failed = pyqtSignal(str)
 
-    def __init__(self, message: str, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        skill_context: str = "",
+        after_send_records: tuple[SkillRecord, ...] = (),
+        skill_runtime: SkillRuntime | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
         super().__init__(parent)
         self.message = message
+        self.skill_context = skill_context
+        self.after_send_records = after_send_records
+        self.skill_runtime = skill_runtime
         self.session_id = f"gui-{uuid4().hex}"
         self._loop: asyncio.AbstractEventLoop | None = None
         self._decision: asyncio.Future[bool] | None = None
@@ -98,7 +116,7 @@ class ChatWorker(QThread):
         service = ChatService()
         try:
             self.progress.emit("select_tool")
-            result = await service.achat(self.message, self.session_id)
+            result = await service.achat(self.message, self.session_id, self.skill_context)
             while result.status == "pending_approval" and result.pending_approval is not None:
                 self._decision = self._loop.create_future()
                 self.progress.emit("run_tool")
@@ -107,6 +125,12 @@ class ChatWorker(QThread):
                 result = await service.resume(result.pending_approval.approval_id, approved, self.session_id)
             if result.tool_result is not None:
                 self.progress.emit("run_tool")
+            if self.skill_runtime is not None:
+                for record in self.after_send_records:
+                    try:
+                        self.skill_runtime.run_hook(record, "after_send", self.message, result.response)
+                    except SkillExecutionError as exc:
+                        self.after_skill_hook_failed.emit(str(exc))
             self.progress.emit("create_response")
             self.completed.emit(result)
         finally:
@@ -545,9 +569,23 @@ class SettingsDialog(QDialog):
 
 
 class MainWindow(QMainWindow):
-    def __init__(self, view_model: WorkbenchViewModel | None = None) -> None:
+    def __init__(
+        self,
+        view_model: WorkbenchViewModel | None = None,
+        *,
+        skill_catalog: SkillCatalog | None = None,
+        skill_state: SkillState | None = None,
+        skill_runtime: SkillRuntime | None = None,
+    ) -> None:
         super().__init__()
         self.view_model = view_model or WorkbenchViewModel()
+        self.workspace = Path.cwd()
+        self.skill_catalog = skill_catalog or SkillCatalog()
+        self.skill_state = skill_state or SkillState(workspace=self.workspace)
+        self.skill_runtime = skill_runtime or SkillRuntime(self.workspace)
+        self._skill_records: dict[str, SkillRecord] = {}
+        self.temporary_skill_ids: list[str] = []
+        self._manual_skill_context: dict[str, str] = {}
         self.setWindowTitle("Copy_Myself")
         self.resize(1260, 800)
 
@@ -560,6 +598,8 @@ class MainWindow(QMainWindow):
         self._stream_text = ""
         self._stream_index = 0
         self._pending_message: str | None = None
+        self._pending_skill_context = ""
+        self._pending_after_send_records: tuple[SkillRecord, ...] = ()
         self._chat_worker: ChatWorker | None = None
         self._approval_dialog: QMessageBox | None = None
         self._refreshing_model_selector = False
@@ -567,6 +607,9 @@ class MainWindow(QMainWindow):
         self.chat_list = ChatListWidget()
         self.model_selector = QComboBox()
         self.input_box = QLineEdit()
+        self.add_button = QToolButton()
+        self.skill_chip_bar = QFrame()
+        self.skill_chip_layout = QHBoxLayout(self.skill_chip_bar)
         self.send_button = QPushButton("发送")
         self.status_dot = QLabel()
         self.status_dot.setObjectName("StatusDot")
@@ -581,10 +624,12 @@ class MainWindow(QMainWindow):
         self.main_stack: QStackedWidget | None = None
         self.inspector_panel: QWidget | None = None
 
+        self._refresh_skill_catalog()
         self._build_ui()
         self._connect_events()
         self._refresh_model_selector()
         self._refresh_messages()
+        self._refresh_skill_chips()
         self._refresh_inspector(None)
         self._set_status("agent就绪", ready=True)
 
@@ -770,18 +815,29 @@ class MainWindow(QMainWindow):
         self.send_button.setText("发送")
         self.send_button.setFixedHeight(42)
         self.send_button.setIcon(fluent_icon("SEND"))
+        self.skill_chip_bar.setObjectName("SkillChipBar")
+        self.skill_chip_layout.setContentsMargins(0, 0, 0, 0)
+        self.skill_chip_layout.setSpacing(6)
+        composer_layout.addWidget(self.skill_chip_bar)
         bottom_row = QHBoxLayout()
         bottom_row.setContentsMargins(0, 0, 0, 0)
         bottom_row.setSpacing(8)
-        add_button = QToolButton()
-        add_button.setObjectName("ComposerGhostButton")
-        add_button.setIcon(fluent_icon("ADD"))
-        add_button.setAccessibleName("添加")
-        add_button.setToolTip("添加")
-        add_button.setFixedSize(34, 34)
-        add_button.setText("")
-        add_button.setEnabled(False)
-        bottom_row.addWidget(add_button)
+        self.add_button.setObjectName("ComposerGhostButton")
+        self.add_button.setIcon(fluent_icon("ADD"))
+        self.add_button.setAccessibleName("添加")
+        self.add_button.setToolTip("添加")
+        self.add_button.setFixedSize(34, 34)
+        self.add_button.setText("")
+        self.add_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.skill_menu = QMenu(self.add_button)
+        self.skill_menu.setObjectName("ComposerAddMenu")
+        self.skill_action = self.skill_menu.addAction("Skill")
+        self.skill_submenu = QMenu("Skill", self.skill_menu)
+        self.skill_submenu.setObjectName("SkillSubmenu")
+        self.skill_submenu.aboutToShow.connect(self._refresh_skill_menu)
+        self.skill_action.setMenu(self.skill_submenu)
+        self.add_button.setMenu(self.skill_menu)
+        bottom_row.addWidget(self.add_button)
         bottom_row.addStretch()
         bottom_row.addWidget(self.model_selector)
         bottom_row.addWidget(self.send_button)
@@ -938,11 +994,163 @@ class MainWindow(QMainWindow):
         self._set_status("MCP 调用入口已就绪", ready=True)
         self.intent_value.setText("MCP 调用入口")
 
+    def _refresh_skill_catalog(self) -> None:
+        self._skill_records = {
+            record.skill_id: record
+            for record in self.skill_catalog.scan()
+            if record.available
+        }
+
+    def _refresh_skill_menu(self) -> None:
+        self._refresh_skill_catalog()
+        self.skill_submenu.clear()
+        records = tuple(self._skill_records.values())
+        if records:
+            for record in records:
+                label = record.name
+                if record.description:
+                    label = f"{label}  ·  {record.description}"
+                action = self.skill_submenu.addAction(fluent_icon("APPLICATION"), label)
+                action.setData(record.skill_id)
+                action.setToolTip(record.description or record.name)
+                action.triggered.connect(
+                    lambda checked=False, skill_id=record.skill_id: self._attach_skill(skill_id, persistent=False)
+                )
+        else:
+            empty_action = self.skill_submenu.addAction("暂无可用 Skill")
+            empty_action.setEnabled(False)
+        self.skill_submenu.addSeparator()
+        manage_action = self.skill_submenu.addAction("管理 Skill...")
+        manage_action.triggered.connect(self._open_skill_picker)
+
+    def _selected_skill_records(self) -> tuple[tuple[SkillRecord, ...], tuple[SkillRecord, ...]]:
+        persistent = tuple(
+            self._skill_records[skill_id]
+            for skill_id in self.skill_state.active_ids()
+            if skill_id in self._skill_records
+        )
+        persistent_ids = {record.skill_id for record in persistent}
+        temporary = tuple(
+            self._skill_records[skill_id]
+            for skill_id in self.temporary_skill_ids
+            if skill_id in self._skill_records and skill_id not in persistent_ids
+        )
+        return persistent, temporary
+
+    def _open_skill_picker(self) -> None:
+        dialog = SkillPickerDialog(self.skill_catalog, self, state=self.skill_state)
+        if dialog.exec() != QDialog.DialogCode.Accepted or dialog.selected_skill_id is None:
+            return
+        self._refresh_skill_catalog()
+        if dialog.request_kind == "on_demand":
+            self._run_on_demand_skill(dialog.selected_skill_id, dialog.persistent)
+            return
+        self._attach_skill(dialog.selected_skill_id, persistent=dialog.persistent)
+
+    def _attach_skill(self, skill_id: str, *, persistent: bool) -> None:
+        if skill_id not in self._skill_records:
+            return
+        if persistent:
+            self.skill_state.set_active(skill_id, True)
+            self.temporary_skill_ids = [item for item in self.temporary_skill_ids if item != skill_id]
+        elif skill_id not in self.skill_state.active_ids() and skill_id not in self.temporary_skill_ids:
+            self.temporary_skill_ids.append(skill_id)
+        self._refresh_skill_chips()
+
+    def _remove_skill(self, skill_id: str, *, persistent: bool) -> None:
+        if persistent:
+            self.skill_state.set_active(skill_id, False)
+        else:
+            self.temporary_skill_ids = [item for item in self.temporary_skill_ids if item != skill_id]
+        self._manual_skill_context.pop(skill_id, None)
+        self._refresh_skill_chips()
+
+    def _refresh_skill_chips(self) -> None:
+        while self.skill_chip_layout.count():
+            item = self.skill_chip_layout.takeAt(0)
+            if item.widget() is not None:
+                item.widget().deleteLater()
+        persistent, temporary = self._selected_skill_records()
+        for is_persistent, records in ((True, persistent), (False, temporary)):
+            for record in records:
+                chip = SkillChip(
+                    record,
+                    persistent=is_persistent,
+                    remove=lambda skill_id=record.skill_id, value=is_persistent: self._remove_skill(skill_id, persistent=value),
+                )
+                self.skill_chip_layout.addWidget(chip)
+        self.skill_chip_bar.setVisible(self.skill_chip_layout.count() > 0)
+
+    def _authorize_skill_scripts(self, records: tuple[SkillRecord, ...]) -> bool:
+        for record in records:
+            if not record.has_scripts or self.skill_state.is_authorized(record):
+                continue
+            detail = f"{record.name} v{record.version}\n\n{record.directory}\n\n此 Skill 包含 Python 脚本，是否授权运行？"
+            choice = QMessageBox.question(
+                self,
+                "授权 Skill 脚本",
+                detail,
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if choice != QMessageBox.StandardButton.Yes:
+                return False
+            self.skill_state.authorize(record)
+        return True
+
+    def _run_on_demand_skill(self, skill_id: str, persistent: bool) -> None:
+        record = self._skill_records.get(skill_id)
+        if record is None or "on_demand" not in record.hooks:
+            return
+        if not self._authorize_skill_scripts((record,)):
+            return
+        try:
+            output = self.skill_runtime.run_hook(record, "on_demand", self.input_box.text().strip())
+        except SkillExecutionError as exc:
+            QMessageBox.warning(self, "Skill 脚本失败", str(exc))
+            return
+        self._attach_skill(skill_id, persistent=persistent)
+        if output:
+            self._manual_skill_context[skill_id] = output
+        self._set_status(f"{record.name} 上下文已准备", ready=True)
+
+    def _prepare_skill_context(self, message: str) -> tuple[str, tuple[SkillRecord, ...]] | None:
+        self._refresh_skill_catalog()
+        persistent, temporary = self._selected_skill_records()
+        selected = (*persistent, *temporary)
+        if not selected:
+            return "", ()
+        if not self._authorize_skill_scripts(selected):
+            return None
+        hook_context: list[tuple[SkillRecord, str]] = []
+        try:
+            for record in selected:
+                output = self.skill_runtime.run_hook(record, "before_send", message)
+                if output:
+                    hook_context.append((record, output))
+        except SkillExecutionError as exc:
+            QMessageBox.warning(self, "Skill 脚本失败", str(exc))
+            return None
+        manual_context = [
+            (self._skill_records[skill_id], output)
+            for skill_id, output in self._manual_skill_context.items()
+            if skill_id in self._skill_records
+        ]
+        context = self.skill_runtime.compile_message(message, persistent, temporary, [*hook_context, *manual_context])
+        return context, tuple(record for record in selected if "after_send" in record.hooks)
+
+    def _show_after_skill_error(self, message: str) -> None:
+        QMessageBox.warning(self, "Skill 脚本失败", message)
+
     def _send_message(self) -> None:
         self._finish_response_stream()
         clean_message = self.input_box.text().strip()
         if not clean_message or self._pending_message is not None:
             return
+        prepared = self._prepare_skill_context(clean_message)
+        if prepared is None:
+            return
+        self._pending_skill_context, self._pending_after_send_records = prepared
         self.input_box.clear()
         self._pending_message = clean_message
         self.view_model.messages.append(ChatMessage(role="user", content=clean_message))
@@ -958,18 +1166,29 @@ class MainWindow(QMainWindow):
         pending_message = self._pending_message
         if pending_message is None:
             return
-        worker = ChatWorker(pending_message, self)
+        worker = ChatWorker(
+            pending_message,
+            skill_context=self._pending_skill_context,
+            after_send_records=self._pending_after_send_records,
+            skill_runtime=self.skill_runtime,
+            parent=self,
+        )
         self._chat_worker = worker
         worker.completed.connect(self._complete_worker_result)
         worker.approval_required.connect(self._show_approval_dialog)
         worker.failed.connect(self._complete_worker_error)
         worker.progress.connect(self._show_progress)
+        worker.after_skill_hook_failed.connect(self._show_after_skill_error)
         worker.finished.connect(worker.deleteLater)
         worker.start()
 
     def _complete_worker_result(self, result: ChatRunResult) -> None:
         pending_message = self._pending_message or result.message
         self._pending_message = None
+        self.temporary_skill_ids.clear()
+        self._pending_skill_context = ""
+        self._pending_after_send_records = ()
+        self._manual_skill_context.clear()
         summary = RunSummary(
             message=pending_message,
             response=result.response,
@@ -994,6 +1213,9 @@ class MainWindow(QMainWindow):
 
     def _complete_worker_error(self, message: str) -> None:
         self._pending_message = None
+        self.temporary_skill_ids.clear()
+        self._pending_skill_context = ""
+        self._pending_after_send_records = ()
         if self.view_model.messages and self.view_model.messages[-1].content == THINKING_MESSAGE:
             self.view_model.messages[-1] = ChatMessage(role="assistant", content=message)
         self.send_button.setEnabled(True)

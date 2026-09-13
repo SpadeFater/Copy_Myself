@@ -29,8 +29,8 @@ class ChatService:
         self.runner = AgentRunner(memory or create_default_memory_store(), coordinator, model_client)
         self._pending_sessions: dict[str, str] = {}
 
-    async def achat(self, message: str, session_id: str = "default") -> ChatRunResult:
-        return self._result(message, await self.runner.arun_state(message, session_id), session_id)
+    async def achat(self, message: str, session_id: str = "default", skill_context: str = "") -> ChatRunResult:
+        return self._result(message, await self.runner.arun_state(message, session_id, skill_context), session_id)
 
     async def resume(self, approval_id: str, approved: bool, session_id: str) -> ChatRunResult:
         if self._pending_sessions.get(approval_id) != session_id:

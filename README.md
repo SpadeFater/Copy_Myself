@@ -77,6 +77,51 @@ copy-myself-gui
 
 PyQt 工作台直接使用 `ChatService`，不需要先启动 FastAPI。它提供会话视图、持久记忆浏览、执行时间线、只读执行图，以及模型和 MCP 服务配置入口。
 
+### Skills
+
+将 Skill 文件夹或 `.skill` ZIP 包放入 `D:\CodexPlace\skills\`。工作台启动及打开 `+ → Skill` 时会自动扫描；有效 ZIP 包会解压为同名文件夹并删除原包。每个 Skill 文件夹必须包含 `SKILL.md`：
+
+```markdown
+---
+id: writer
+name: Writer
+description: Draft concise copy
+version: 1.0.0
+before_send: prepare.py
+after_send: finish.py
+on_demand: collect.py
+---
+
+Write directly and preserve the user's language.
+```
+
+`id` 默认为文件夹名。`before_send`、`after_send` 和 `on_demand` 可选，且只能指向 Skill 文件夹内的 Python 文件。首次运行某个版本的脚本时，工作台会请求授权；更改版本后需要重新授权。选择 Skill 时可指定仅用于当前消息，或持续用于当前工作区。
+
+### Windows executable
+
+项目包含 GUI、MCP 网关和内置 MCP 三个进程，因此需要一起打包三个 exe。先在 Windows 项目根目录安装依赖和 PyInstaller：
+
+```powershell
+python -m pip install -e .[office]
+python -m pip install -U pyinstaller
+```
+
+执行构建脚本：
+
+```powershell
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\packaging\build_windows.ps1 -OutputRoot D:\CodexPlace -AppName CMapp
+```
+
+如果依赖安装在虚拟环境，传入同一个解释器：
+
+```powershell
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\packaging\build_windows.ps1 -Python .\.venv\Scripts\python.exe -OutputRoot D:\CodexPlace -AppName CMapp
+```
+
+产物位于 `D:\CodexPlace\CMapp\`：`CMapp.exe`、`CMappGateway.exe` 和 `CMappBuiltinMcp.exe`。三个文件必须保留在同一目录，启动 `D:\CodexPlace\CMapp\CMapp.exe`。模型配置、MCP 配置和记忆数据库仍写入用户目录；也可以用 `COPY_MYSELF_CONFIG_DIR`、`COPY_MYSELF_MEMORY_PATH` 等环境变量指定位置。
+
+不要只打包 `gui/app.py`：冻结后的 `sys.executable` 不是 Python 解释器，GUI 无法按源码方式启动网关和内置 MCP。PyInstaller 应在目标系统上构建；本脚本面向 Windows。
+
 > [!WARNING]
 > `PyQt6-Fluent-Widgets` 的免费版本采用 GPLv3。发布闭源构建前，请确认分发方式符合 GPL，或取得相应的商业许可。
 

@@ -73,6 +73,8 @@ def _model_messages(state: ButlerState) -> list[ChatMessage]:
     messages: list[ChatMessage] = [{"role": "system", "content": "You are Copy_Myself, a concise local-first personal assistant. Answer in the user's language. Use an existing tool when possible. If no available tool can fulfill a concrete request, you may call builtin__create_tool once with a complete versioned Python or Node stdio MCP server, exact dependency versions, declared capabilities, and a next_call for the original request. Do not create tools for ordinary conversation."}]
     if state["memory_context"]:
         messages.append({"role": "system", "content": "Relevant memory:\n" + "\n".join(state["memory_context"])})
+    if state.get("skill_context"):
+        messages.append({"role": "system", "content": state["skill_context"]})
     messages.append({"role": "user", "content": state["user_input"]})
     return messages
 

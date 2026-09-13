@@ -10,6 +10,8 @@ from typing import Any, Awaitable, Callable
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
+from runtime_paths import module_command
+
 
 class McpGatewayClient:
     """Owns the MCP transport in one task and serializes session operations."""
@@ -35,7 +37,8 @@ class McpGatewayClient:
             async with AsyncExitStack() as stack:
                 # Gateway is trusted and resolves secret references; it still passes a minimal env downstream.
                 env = dict(os.environ)
-                read, write = await stack.enter_async_context(stdio_client(StdioServerParameters(command=sys.executable, args=["-m", "mcp_gateway.server"], env=env)))
+                command, args = module_command("mcp_gateway.server", ("CMappGateway.exe", "CopyMyselfGateway.exe"))
+                read, write = await stack.enter_async_context(stdio_client(StdioServerParameters(command=command, args=args, env=env)))
                 session = await stack.enter_async_context(ClientSession(read, write))
                 await session.initialize()
                 self._ready.set_result(None)

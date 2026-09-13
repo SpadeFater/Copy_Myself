@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import os
-import sys
 from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from pathlib import Path
@@ -14,6 +13,7 @@ from mcp.client.stdio import stdio_client
 from mcp.client.streamable_http import streamable_http_client
 
 from config import McpServiceSettings
+from runtime_paths import module_command
 from .errors import GatewayError
 
 
@@ -124,4 +124,5 @@ class ConnectionManager:
 
 def builtin_service(project_root: Path | None = None) -> McpServiceSettings:
     root = project_root or Path(__file__).resolve().parents[1]
-    return McpServiceSettings(service_id="builtin", name="CopyMyself Builtin", transport="stdio", command=sys.executable, args=("-m", "builtin_mcp.server"), env={"PYTHONPATH": str(root)})
+    command, args = module_command("builtin_mcp.server", ("CMappBuiltinMcp.exe", "CopyMyselfBuiltinMcp.exe"))
+    return McpServiceSettings(service_id="builtin", name="CopyMyself Builtin", transport="stdio", command=command, args=tuple(args), env={"PYTHONPATH": str(root)})

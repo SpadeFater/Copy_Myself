@@ -364,6 +364,115 @@ QComboBox#ComposerModelSelector QAbstractItemView {{
     font-size: 18px;
     font-weight: 600;
 }}
+QToolButton#ComposerGhostButton::menu-indicator {{
+    image: none;
+    width: 0px;
+}}
+#ComposerAddMenu, QMenu#SkillSubmenu {{
+    background: #FFFFFF;
+    border: 1px solid {PALETTE['border']};
+    border-radius: 10px;
+    color: {PALETTE['text']};
+    padding: 6px;
+}}
+#ComposerAddMenu::item, QMenu#SkillSubmenu::item {{
+    border-radius: 7px;
+    padding: 8px 12px;
+    margin: 1px 0;
+}}
+#ComposerAddMenu::item:selected, QMenu#SkillSubmenu::item:selected {{
+    background: {PALETTE['primary_soft']};
+    color: {PALETTE['primary']};
+}}
+#ComposerAddMenu::separator, QMenu#SkillSubmenu::separator {{
+    height: 1px;
+    background: {PALETTE['border']};
+    margin: 5px 8px;
+}}
+#SkillChipBar {{ background: transparent; }}
+#SkillChip {{
+    background: {PALETTE['primary_soft']};
+    border: 1px solid #CFE4E1;
+    border-radius: 8px;
+}}
+#SkillChipName {{ color: {PALETTE['primary']}; font-size: 11px; font-weight: 700; }}
+#SkillChipRemove {{
+    background: transparent;
+    border: none;
+    border-radius: 6px;
+    color: {PALETTE['primary']};
+}}
+#SkillChipRemove:hover {{ background: #CFE4E1; }}
+#SkillPickerDialog {{
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #FFFFFF, stop:0.58 #F4FAF8, stop:1 #FFF8EF);
+    color: {PALETTE['text']};
+}}
+#SkillPickerTitle {{ color: {PALETTE['text']}; font-size: 21px; font-weight: 700; }}
+#SkillPickerSubtitle {{ color: {PALETTE['text_muted']}; font-size: 12px; }}
+#SkillModeLabel {{ color: {PALETTE['text_muted']}; font-size: 11px; font-weight: 700; }}
+#SkillList {{
+    background: rgba(255, 255, 255, 0.78);
+    border: 1px solid {PALETTE['border']};
+    border-radius: 12px;
+    color: {PALETTE['text']};
+    outline: none;
+    padding: 5px;
+    show-decoration-selected: 1;
+}}
+#SkillList::item {{
+    background: transparent;
+    border: none;
+    border-bottom: 1px solid {PALETTE['border']};
+    padding: 0;
+}}
+#SkillList::item:last {{ border-bottom: none; }}
+#SkillList::item:selected {{ background: {PALETTE['primary_soft']}; color: {PALETTE['text']}; }}
+#SkillList::item:disabled {{ color: {PALETTE['text_muted']}; }}
+#SkillListRow {{ background: transparent; border-radius: 9px; }}
+#SkillListRow[selected="true"] {{ background: #E1EFED; border: 1px solid #CFE4E1; }}
+#SkillListRow[disabled="true"] {{ opacity: 0.6; }}
+#SkillRowIcon {{ color: {PALETTE['primary']}; padding-top: 2px; }}
+#SkillRowName {{ color: {PALETTE['text']}; font-size: 13px; font-weight: 700; }}
+#SkillRowDescription {{ color: {PALETTE['text_muted']}; font-size: 12px; }}
+#SkillRowMeta {{ color: #8A9898; font-family: "JetBrains Mono", "Consolas"; font-size: 10px; }}
+#SkillRowStatus {{
+    background: #EEF6F4;
+    border: 1px solid #D7E6E3;
+    border-radius: 8px;
+    color: {PALETTE['primary']};
+    font-size: 10px;
+    font-weight: 700;
+    padding: 5px 7px;
+}}
+#SkillRowStatus[state="unavailable"] {{ background: #F7EDEC; border-color: #E8D0CC; color: #A55B52; }}
+#SkillRefreshButton {{
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: 8px;
+    color: {PALETTE['text_muted']};
+    padding: 6px;
+}}
+#SkillRefreshButton:hover {{ background: {PALETTE['primary_soft']}; border-color: {PALETTE['border']}; color: {PALETTE['primary']}; }}
+#SkillRefreshButton:focus {{ border-color: {PALETTE['focus']}; }}
+#SkillModeSelector {{
+    background: #FFFFFF;
+    border: 1px solid {PALETTE['border']};
+    border-radius: 9px;
+    color: {PALETTE['text']};
+    padding: 7px 30px 7px 10px;
+    min-width: 148px;
+}}
+#SkillModeSelector:hover {{ border-color: {PALETTE['focus']}; }}
+#SkillModeSelector:focus {{ border-color: {PALETTE['focus']}; outline: 2px solid rgba(111, 174, 179, 0.22); outline-offset: 0; }}
+QComboBox#SkillModeSelector QAbstractItemView {{
+    background: #FFFFFF;
+    border: 1px solid {PALETTE['border']};
+    border-radius: 8px;
+    color: {PALETTE['text']};
+    padding: 4px;
+    selection-background-color: {PALETTE['primary_soft']};
+    selection-color: {PALETTE['text']};
+}}
 QTabWidget#SettingsTabs::pane {{
     background: {PALETTE['surface']};
     border: 1px solid {PALETTE['border']};

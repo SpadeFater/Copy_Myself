@@ -17,9 +17,9 @@ class AgentRunner:
         self.coordinator = coordinator or ToolExecutionCoordinator()
         self.graph = build_graph(memory, self.coordinator, model_client, InMemorySaver())
 
-    async def arun_state(self, user_input: str, session_id: str):
+    async def arun_state(self, user_input: str, session_id: str, skill_context: str = ""):
         await self.coordinator.client.start()
-        return await self.graph.ainvoke(create_initial_state(user_input, session_id), {"configurable": {"thread_id": session_id}})
+        return await self.graph.ainvoke(create_initial_state(user_input, session_id, skill_context=skill_context), {"configurable": {"thread_id": session_id}})
 
     async def resume_state(self, approved: bool, session_id: str):
         await self.coordinator.client.start()
