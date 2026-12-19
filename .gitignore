@@ -13,16 +13,20 @@
 !/app_logging.py
 !/cli.py
 !/config.py
+!/runtime_paths.py
+!/qt_bootstrap.py
+!/packaging/
+!/packaging/**
 
 # Application modules
 !/agent/
 !/agent/**
 !/api/
 !/api/**
-!/builtin_mcp/
-!/builtin_mcp/**
 !/domain/
 !/domain/**
+!/rust/
+!/rust/**
 !/gui/
 !/gui/**
 !/llm/
@@ -31,6 +35,8 @@
 !/memory/**
 !/mcp_gateway/
 !/mcp_gateway/**
+!/skills/
+!/skills/**
 
 # Python caches and build outputs
 __pycache__/
@@ -45,6 +51,7 @@ __pycache__/
 htmlcov/
 build/
 dist/
+rust/target/
 *.egg-info/
 
 # Local environments and secrets

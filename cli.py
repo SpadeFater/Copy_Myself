@@ -70,18 +70,16 @@ def _run_models_command(argv: list[str]) -> int:
 
 async def _run(message: str) -> ChatRunResult:
     service = ChatService()
+
+    def approve(pending) -> bool:
+        print(f"Approval required: {pending.service_id} / {pending.tool}\n{pending.summary}")
+        if not sys.stdin.isatty():
+            print("Non-interactive input: rejecting tool call.")
+            return False
+        return input("Approve? [y/N] ").strip().casefold() == "y"
+
     try:
-        result = await service.achat(message, "cli")
-        while result.status == "pending_approval" and result.pending_approval is not None:
-            pending = result.pending_approval
-            print(f"Approval required: {pending.service_id} / {pending.tool}\n{pending.summary}")
-            if not sys.stdin.isatty():
-                approved = False
-                print("Non-interactive input: rejecting tool call.")
-            else:
-                approved = input("Approve? [y/N] ").strip().casefold() == "y"
-            result = await service.resume(pending.approval_id, approved, "cli")
-        return result
+        return await service.achat_with_approval(message, "cli", on_approval=approve)
     finally:
         await service.runner.close()
 

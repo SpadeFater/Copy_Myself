@@ -133,6 +133,8 @@ def _contains_signal(text: str, phrases: Iterable[str]) -> bool:
 class GraphMemoryStore:
     """Local-first SQLite graph store for durable memory nodes and edges."""
 
+    MAX_EDGE_CANDIDATES = 500
+
     def __init__(self, path: str | Path) -> None:
         self.path = str(path)
         self._is_file_database = self.path != ":memory:"
@@ -335,11 +337,11 @@ class GraphMemoryStore:
                 (node.id, node.id),
             )
             existing_rows = self._connection.execute(
-                "SELECT * FROM memory_nodes WHERE id <> ? ORDER BY rowid",
-                (node.id,),
+                "SELECT * FROM memory_nodes WHERE id <> ? ORDER BY rowid DESC LIMIT ?",
+                (node.id, self.MAX_EDGE_CANDIDATES),
             ).fetchall()
-            existing_nodes = [self._node_from_row(row) for row in existing_rows]
-            for previous in existing_nodes:
+            for row in existing_rows:
+                previous = self._node_from_row(row)
                 for edge in self._derive_edges(previous, node):
                     self._insert_edge(edge)
         except Exception:
@@ -422,11 +424,11 @@ class GraphMemoryStore:
         return self.list_edges(**filters)
 
     def get_edges(self, node_id: str) -> list[MemoryEdge]:
-        return [
-            edge
-            for edge in self.list_edges()
-            if edge.from_node == node_id or edge.to_node == node_id
-        ]
+        rows = self._connection.execute(
+            "SELECT * FROM memory_edges WHERE from_node = ? OR to_node = ? ORDER BY rowid",
+            (node_id, node_id),
+        ).fetchall()
+        return [self._edge_from_row(row) for row in rows]
 
     def get_related_nodes(self, node_id: str) -> list[MemoryNode]:
         rows = self._connection.execute(
@@ -461,6 +463,7 @@ class GraphMemoryStore:
             raise TypeError("query must be a string")
 
         nodes = self.list_nodes()
+        nodes_by_id = {node.id: node for node in nodes}
         query_tokens = _tokens(query)
         phrase = query.strip().lower()
         scored: list[tuple[float, int, MemoryNode]] = []
@@ -484,7 +487,7 @@ class GraphMemoryStore:
                     related_id = (
                         edge.to_node if edge.from_node == seed.id else edge.from_node
                     )
-                    related = self.get_node(related_id)
+                    related = nodes_by_id.get(related_id)
                     if related is None:
                         continue
                     related_score = scores_by_id.get(related.id, 0.0)

@@ -234,8 +234,12 @@ class McpServiceSettings:
             raise ValueError("MCP service_id must use lowercase letters, numbers, '-' or '_'.")
         object.__setattr__(self, "service_id", service_id)
         object.__setattr__(self, "endpoint", _clean_text(self.endpoint) or "")
-        transport = _clean_text(self.transport) or "stdio"
-        object.__setattr__(self, "transport", "streamable_http" if transport == "http" else transport)
+        transport = (_clean_text(self.transport) or "stdio").lower()
+        if transport == "http":
+            transport = "streamable_http"
+        if transport not in {"stdio", "streamable_http"}:
+            raise ValueError("MCP service transport must be 'stdio', 'http' or 'streamable_http'.")
+        object.__setattr__(self, "transport", transport)
         object.__setattr__(self, "command", _clean_text(self.command) or "")
         object.__setattr__(self, "args", _coerce_string_sequence(self.args))
         object.__setattr__(self, "headers", _coerce_string_mapping(self.headers))
@@ -557,13 +561,6 @@ def resolve_current_model_name(
         if provider.enabled:
             return provider.model_name
     return DEFAULT_MODEL_NAME
-
-
-def resolve_configured_model_name(env: Mapping[str, str] | None = None) -> str:
-    source = env if env is not None else os.environ
-    assert source is not None
-    configured = _first_env_value(source, CURRENT_MODEL_ENV_VARS)
-    return configured or LEGACY_MODEL_PLACEHOLDER
 
 
 def _resolve_model_settings(

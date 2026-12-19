@@ -35,7 +35,9 @@ class ApprovalStore:
         self._records: dict[str, PendingApproval] = {}
 
     def create(self, session_id: str, tool: str, arguments: dict[str, Any]) -> PendingApproval:
-        item = PendingApproval(secrets.token_urlsafe(24), session_id, tool, dict(arguments), arguments_hash(arguments), datetime.now(timezone.utc) + self.ttl)
+        now = datetime.now(timezone.utc)
+        self._purge(now)
+        item = PendingApproval(secrets.token_urlsafe(24), session_id, tool, dict(arguments), arguments_hash(arguments), now + self.ttl)
         self._records[item.approval_id] = item
         return item
 
@@ -51,10 +53,18 @@ class ApprovalStore:
             raise ValueError("approval_already_resolved")
         if item.session_id != session_id:
             raise ValueError("approval_session_mismatch")
-        if datetime.now(timezone.utc) >= item.expires_at:
+        now = datetime.now(timezone.utc)
+        if now >= item.expires_at:
             item.status = "expired"
+            self._purge(now)
             raise ValueError("approval_expired")
         if item.tool != tool or item.argument_hash != arguments_hash(arguments):
             raise ValueError("approval_arguments_mismatch")
         item.status = "approved" if approved else "rejected"
+        self._records.pop(approval_id, None)
         return ApprovalDecision(approved, item.arguments)
+
+    def _purge(self, now: datetime) -> None:
+        stale = [approval_id for approval_id, item in self._records.items() if item.status != "pending" or now >= item.expires_at]
+        for approval_id in stale:
+            del self._records[approval_id]

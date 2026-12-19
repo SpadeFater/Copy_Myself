@@ -3,14 +3,71 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-import sys
+import re
 from contextlib import AsyncExitStack
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, Mapping
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
 from runtime_paths import module_command
+
+
+_ENV_WHITELIST = (
+    "PATH",
+    "PATHEXT",
+    "SYSTEMROOT",
+    "SYSTEMDRIVE",
+    "WINDIR",
+    "TEMP",
+    "TMP",
+    "COMSPEC",
+    "USERPROFILE",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "HOME",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "PYTHONPATH",
+    "PYTHONIOENCODING",
+    "PYTHONUTF8",
+)
+_ENV_REFERENCE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+
+
+def _referenced_env_names(values: Mapping[str, str]) -> set[str]:
+    names: set[str] = set()
+    for value in values.values():
+        names.update(_ENV_REFERENCE.findall(str(value)))
+    return names
+
+
+def _gateway_environment() -> dict[str, str]:
+    env = {key: os.environ[key] for key in _ENV_WHITELIST if key in os.environ}
+    for key, value in os.environ.items():
+        if key.startswith("COPY_MYSELF_"):
+            env[key] = value
+    referenced: set[str] = set()
+    try:
+        from config import load_mcp_service_settings
+
+        for service in load_mcp_service_settings():
+            referenced.update(_referenced_env_names(service.env))
+            referenced.update(_referenced_env_names(service.headers))
+    except Exception:
+        pass
+    try:
+        from mcp_gateway.generated_tools import GeneratedToolManager
+
+        for service in GeneratedToolManager().list_services():
+            referenced.update(_referenced_env_names(service.env))
+            referenced.update(_referenced_env_names(service.headers))
+    except Exception:
+        pass
+    for key in referenced:
+        if key in os.environ:
+            env[key] = os.environ[key]
+    return env
 
 
 class McpGatewayClient:
@@ -36,7 +93,7 @@ class McpGatewayClient:
         try:
             async with AsyncExitStack() as stack:
                 # Gateway is trusted and resolves secret references; it still passes a minimal env downstream.
-                env = dict(os.environ)
+                env = _gateway_environment()
                 command, args = module_command("mcp_gateway.server", ("CMappGateway.exe", "CopyMyselfGateway.exe"))
                 read, write = await stack.enter_async_context(stdio_client(StdioServerParameters(command=command, args=args, env=env)))
                 session = await stack.enter_async_context(ClientSession(read, write))
@@ -48,13 +105,33 @@ class McpGatewayClient:
                         break
                     operation, future = item
                     try:
-                        future.set_result(await operation(session))
+                        result = await operation(session)
                     except BaseException as exc:
-                        future.set_exception(exc)
+                        if not future.done():
+                            future.set_exception(exc)
+                    else:
+                        if not future.done():
+                            future.set_result(result)
         except BaseException as exc:
             if not self._ready.done():
                 self._ready.set_exception(exc)
-            raise
+            self._fail_pending(RuntimeError("MCP gateway connection closed."))
+        finally:
+            self._fail_pending(RuntimeError("MCP gateway connection closed."))
+
+    def _fail_pending(self, error: Exception) -> None:
+        if self._queue is None:
+            return
+        while True:
+            try:
+                item = self._queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            if item is None:
+                continue
+            _, future = item
+            if not future.done():
+                future.set_exception(error)
 
     async def _request(self, operation: Callable[[ClientSession], Awaitable[Any]]) -> Any:
         if self.session is not None:
@@ -67,8 +144,12 @@ class McpGatewayClient:
 
     async def close(self) -> None:
         if self._queue is not None and self._task is not None:
-            await self._queue.put(None)
-            await self._task
+            if not self._task.done():
+                await self._queue.put(None)
+            try:
+                await self._task
+            except Exception:
+                pass
         self._queue = None
         self._task = None
         self._ready = None

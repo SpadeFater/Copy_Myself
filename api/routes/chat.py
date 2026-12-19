@@ -5,7 +5,6 @@ from dataclasses import replace
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import JSONResponse
 
-from agent.service import ChatService
 from api.schemas import ApprovalRequest, ChatRequest, ChatResponse, StatusResponse
 from api.session_store import SessionStore
 from config import list_model_provider_settings
@@ -38,10 +37,13 @@ def create_router(session_store: SessionStore) -> APIRouter:
         session = session_store.get_or_create(request.session_id)
         service = service_for_request(session, request.model)
         result = await service.achat(request.message, session.session_id)
+        if result.status == "pending_approval" and result.pending_approval is not None:
+            session.pending_services[result.pending_approval.approval_id] = service
         payload = ChatResponse(
             message=request.message,
             response=result.response,
-            intent=result.intent,
+            plan_summary=result.plan_summary,
+            steps=list(result.steps),
             tool_result=result.tool_result,
             memory_context=result.memory_context,
             session_id=session.session_id,
@@ -53,18 +55,15 @@ def create_router(session_store: SessionStore) -> APIRouter:
     @router.post("/approvals/{approval_id}", response_model=ChatResponse)
     async def approval(approval_id: str, request: ApprovalRequest):
         session = session_store.get_or_create(request.session_id)
-        services = [session.service, *session.model_services.values()]
-        result = None
-        for service in services:
-            candidate = await service.resume(approval_id, request.approved, session.session_id)
-            if candidate.status != "failed" or candidate.response != "approval_session_mismatch":
-                result = candidate
-                break
-        if result is None:
-            result = ChatService._failed("approval_session_mismatch")
+        service = session.pending_services.pop(approval_id, None)
+        if service is None:
+            raise HTTPException(status_code=409, detail="approval_session_mismatch")
+        result = await service.resume(approval_id, request.approved, session.session_id)
         if result.status == "failed":
             raise HTTPException(status_code=409, detail=result.response)
-        payload = ChatResponse(message=result.message, response=result.response, intent=result.intent, tool_result=result.tool_result, memory_context=result.memory_context, session_id=session.session_id, status=result.status, pending_approval=result.pending_approval.__dict__ if result.pending_approval else None)
+        if result.status == "pending_approval" and result.pending_approval is not None:
+            session.pending_services[result.pending_approval.approval_id] = service
+        payload = ChatResponse(message=result.message, response=result.response, plan_summary=result.plan_summary, steps=list(result.steps), tool_result=result.tool_result, memory_context=result.memory_context, session_id=session.session_id, status=result.status, pending_approval=result.pending_approval.__dict__ if result.pending_approval else None)
         return JSONResponse(status_code=202 if result.status == "pending_approval" else 200, content=payload.model_dump(mode="json"))
 
     return router

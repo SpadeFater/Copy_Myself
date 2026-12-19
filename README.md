@@ -79,7 +79,7 @@ PyQt 工作台直接使用 `ChatService`，不需要先启动 FastAPI。它提�
 
 ### Skills
 
-将 Skill 文件夹或 `.skill` ZIP 包放入 `D:\CodexPlace\skills\`。工作台启动及打开 `+ → Skill` 时会自动扫描；有效 ZIP 包会解压为同名文件夹并删除原包。每个 Skill 文件夹必须包含 `SKILL.md`：
+将 Skill 文件夹或 `.skill` ZIP 包放入 Skill 根目录。Windows 默认使用 `D:\CodexPlace\skills\`，其他平台默认 `~/.copy_myself/skills/`；可通过 `COPY_MYSELF_SKILLS_ROOT` 覆盖。工作台启动及打开 `+ → Skill` 时会自动扫描；有效 ZIP 包会解压为同名文件夹并删除原包。每个 Skill 文件夹必须包含 `SKILL.md`：
 
 ```markdown
 ---
@@ -99,42 +99,29 @@ Write directly and preserve the user's language.
 
 ### Windows executable
 
-项目包含 GUI、MCP 网关和内置 MCP 三个进程，因此需要一起打包三个 exe。先在 Windows 项目根目录安装依赖和 PyInstaller：
+项目包含 GUI、MCP 网关和内置 MCP 三个进程，因此发布时需要一起打包三个 exe，并保证三者位于同一目录：`CMapp.exe`、`CMappGateway.exe` 和 `CMappBuiltinMcp.exe`。三个文件必须保留在同一目录，启动 `CMapp.exe`。模型配置、MCP 配置和记忆数据库仍写入用户目录；也可以用 `COPY_MYSELF_CONFIG_DIR`、`COPY_MYSELF_MEMORY_PATH` 等环境变量指定位置。
 
-```powershell
-python -m pip install -e .[office]
-python -m pip install -U pyinstaller
-```
-
-执行构建脚本：
-
-```powershell
-pwsh -NoProfile -ExecutionPolicy Bypass -File .\packaging\build_windows.ps1 -OutputRoot D:\CodexPlace -AppName CMapp
-```
-
-如果依赖安装在虚拟环境，传入同一个解释器：
-
-```powershell
-pwsh -NoProfile -ExecutionPolicy Bypass -File .\packaging\build_windows.ps1 -Python .\.venv\Scripts\python.exe -OutputRoot D:\CodexPlace -AppName CMapp
-```
-
-产物位于 `D:\CodexPlace\CMapp\`：`CMapp.exe`、`CMappGateway.exe` 和 `CMappBuiltinMcp.exe`。三个文件必须保留在同一目录，启动 `D:\CodexPlace\CMapp\CMapp.exe`。模型配置、MCP 配置和记忆数据库仍写入用户目录；也可以用 `COPY_MYSELF_CONFIG_DIR`、`COPY_MYSELF_MEMORY_PATH` 等环境变量指定位置。
-
-不要只打包 `gui/app.py`：冻结后的 `sys.executable` 不是 Python 解释器，GUI 无法按源码方式启动网关和内置 MCP。PyInstaller 应在目标系统上构建；本脚本面向 Windows。
+不要只打包 `gui/app.py`：冻结后的 `sys.executable` 不是 Python 解释器，GUI 无法按源码方式启动网关和内置 MCP。PyInstaller 应在目标系统上构建。
 
 > [!WARNING]
 > `PyQt6-Fluent-Widgets` 的免费版本采用 GPLv3。发布闭源构建前，请确认分发方式符合 GPL，或取得相应的商业许可。
 
 ## Tools that ask before they act.
 
-所有工具通过官方 Python MCP SDK 接入。Agent 与 `copy-myself-mcp-gateway` 建立一个 stdio 连接；网关负责连接内置工具和第三方 stdio 或 Streamable HTTP MCP 服务。
+所有内置工具由 Rust MCP 服务 `rust/builtin_mcp` 提供。Agent 与 `copy-myself-mcp-gateway` 建立一个 stdio 连接；网关负责连接内置工具和第三方 stdio 或 Streamable HTTP MCP 服务。首次使用前先构建内置服务：
+
+```powershell
+cargo build --release --manifest-path rust/Cargo.toml
+```
+
+网关默认启动 `rust/target/release/copy-myself-builtin-mcp(.exe)`，可用 `COPY_MYSELF_BUILTIN_MCP_BIN` 指定其他二进制路径。
 
 ### Built-in tools
 
 - `getTime`：返回 IANA 时区或已支持地点的当前时间。
 - `filesystem`：在允许的根目录内列出、读取、搜索、写入、打补丁、复制、移动和安全删除文件。
-- `office`：读取或操作 Word、Excel 和 PowerPoint；需要安装可选 Office 依赖。
-- `create_tool`：在确认后创建、校验并安装一个生成式 MCP 工具。
+- `office`：通过 Windows COM 读取或操作 Word、Excel 和 PowerPoint（以及 WPS）。
+- `create_tool`：在确认后创建、校验并安装一个生成式 Rust MCP 工具。
 
 模型可见的工具名使用 `service_id__tool`，网关的目录和审计身份使用 `service_id/tool`。
 
@@ -185,27 +172,28 @@ copy-myself models rollback --json
 
 ## Generated MCP tools.
 
-当现有工具目录无法满足请求时，模型可在获得确认后生成一个 MCP 工具。每个版本保存在：
+当现有工具目录无法满足请求时，模型可在获得确认后生成一个 MCP 工具。生成工具只支持 Rust：源码是单个仅依赖标准库的 `.rs` 文件，不声明外部依赖，入口默认为 `main.rs`。每个版本保存在：
 
 ```text
-builtin_mcp/tools/generated/<tool_id>/<version>/
+generated_tools/<tool_id>/<version>/
 ```
 
-目录包含清单、源码、测试和依赖锁定数据。工具版本在网关刷新时被发现，并作为独立的 Docker stdio 服务运行。
+目录包含清单、Rust 源码和构建日志。工具版本在网关刷新时被发现，并作为独立的 Docker stdio 服务运行；构建使用 `rust:1.85-slim` 镜像离线执行 `rustc`。
 
-生成工具必须声明能力，例如网络、文件系统、进程或密钥访问。Docker 运行时采用只读根文件系统、非 root 用户、资源限制且默认无网络；校验或镜像构建失败不会替换现有启用版本。
+生成工具必须声明能力，例如网络、文件系统、进程或密钥访问；源码中出现对应 API 但没有声明能力会被拒绝。Docker 运行时采用只读根文件系统、非 root 用户、资源限制且默认无网络；校验或镜像构建失败不会替换现有启用版本。
 
 ## Project layout
 
 ```text
 agent/        LangGraph runtime、工具选择与 ChatService
 api/          FastAPI 应用、路由与会话存储
-builtin_mcp/  内置 FastMCP 服务及工具实现
 domain/       纯业务对象
 gui/          PyQt 桌面工作台与视图模型
 llm/          模型协议与 OpenAI-compatible provider
 memory/       记忆存储、抽取与图结构实现
 mcp_gateway/  MCP 连接、目录、策略、确认与审计
+rust/         Rust 工作区（builtin_mcp：内置 MCP 服务）
+generated_tools/ 生成工具清单与源码存储目录（运行时创建）
 cli.py        本地命令行入口
 config.py     环境变量和本地配置读写
 ```

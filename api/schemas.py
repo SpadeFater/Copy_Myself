@@ -14,7 +14,8 @@ class ChatRequest(BaseModel):
 class ChatResponse(BaseModel):
     message: str
     response: str
-    intent: str
+    plan_summary: str = ""
+    steps: list[dict[str, Any]] = []
     tool_result: dict[str, Any] | None = None
     memory_context: list[str] = []
     session_id: str | None = None

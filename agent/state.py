@@ -1,9 +1,8 @@
 from __future__ import annotations
 
-from typing import Any, Literal, TypedDict
+from typing import Any, TypedDict
 
-
-Intent = Literal["unknown", "chat", "time_lookup"]
+from agent.trace import ReasoningStep
 
 
 class ButlerState(TypedDict):
@@ -11,30 +10,32 @@ class ButlerState(TypedDict):
 
     user_input: str
     skill_context: str
-    messages: list[dict[str, str]]
-    intent: Intent
-    tool_name: str | None
-    tool_arguments: dict[str, Any]
-    tool_result: dict[str, Any] | None
+    session_id: str
     memory_context: list[str]
+    conversation: list[dict[str, Any]]
+    pending_tool_calls: list[dict[str, Any]]
+    steps: list[ReasoningStep]
+    iteration: int
+    plan_summary: str
+    tool_result: dict[str, Any] | None
+    tool_definitions: list[dict[str, Any]]
     response: str | None
     error: str | None
-    session_id: str
-    tool_definitions: list[dict[str, Any]]
 
 
 def create_initial_state(user_input: str, session_id: str = "default", *, skill_context: str = "") -> ButlerState:
     return {
         "user_input": user_input,
         "skill_context": skill_context,
-        "messages": [],
-        "intent": "unknown",
-        "tool_name": None,
-        "tool_arguments": {},
-        "tool_result": None,
+        "session_id": session_id,
         "memory_context": [],
+        "conversation": [],
+        "pending_tool_calls": [],
+        "steps": [],
+        "iteration": 0,
+        "plan_summary": "",
+        "tool_result": None,
+        "tool_definitions": [],
         "response": None,
         "error": None,
-        "session_id": session_id,
-        "tool_definitions": [],
     }

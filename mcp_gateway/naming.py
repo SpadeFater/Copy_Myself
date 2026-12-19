@@ -19,10 +19,3 @@ def model_tool_name(service_id: str, tool: str) -> str:
     if not safe_tool:
         raise ValueError("invalid_tool_name")
     return f"{normalize_service_id(service_id)}__{safe_tool}"
-
-
-def split_model_tool_name(value: str) -> tuple[str, str]:
-    service, separator, tool = value.partition("__")
-    if not separator or not service or not tool:
-        raise ValueError("invalid_model_tool_name")
-    return normalize_service_id(service), tool

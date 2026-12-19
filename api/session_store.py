@@ -16,6 +16,7 @@ class WorkbenchSession:
     memory: MemoryStore = field(default_factory=create_default_memory_store)
     service: ChatService = field(init=False)
     model_services: dict[str, ChatService] = field(default_factory=dict)
+    pending_services: dict[str, ChatService] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         self.service = ChatService(memory=self.memory)

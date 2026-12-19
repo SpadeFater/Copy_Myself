@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 import json
-from contextlib import asynccontextmanager
-from typing import Any, AsyncIterator
+import time
+from typing import Any
 
 from mcp.server.lowlevel import Server
 from mcp.server.stdio import stdio_server
@@ -15,7 +15,7 @@ from .catalog import ToolCatalog, descriptor
 from .connections import ConnectionManager, builtin_service
 from .errors import GatewayError
 from .policy import ToolPolicy
-from builtin_mcp.tools.generated.manager import GeneratedToolManager
+from mcp_gateway.generated_tools import GeneratedToolManager
 
 APPROVAL_TOOL = "_copy_myself_approval"
 
@@ -89,6 +89,7 @@ class GatewayRuntime:
         return await self._execute(item, decision.arguments, session_id, "approved")
 
     async def _execute(self, item, arguments: dict[str, Any], session_id: str, decision: str) -> dict[str, Any]:
+        started = time.monotonic()
         try:
             result = await self.connections.call_tool(item.service_id, item.downstream_name, arguments)
             payload = result.structuredContent
@@ -97,13 +98,16 @@ class GatewayRuntime:
             outcome = "error" if result.isError else "ok"
             if outcome == "ok" and item.service_id == "builtin" and item.downstream_name == "create_tool":
                 await self.refresh()
-            self.audit.record(session_id, item.service_id, item.canonical_name, arguments, outcome, decision)
+            duration_ms = int((time.monotonic() - started) * 1000)
+            self.audit.record(session_id, item.service_id, item.canonical_name, arguments, outcome, decision, duration_ms=duration_ms)
             return {"code": outcome, "result": payload}
         except TimeoutError as exc:
-            self.audit.record(session_id, item.service_id, item.canonical_name, arguments, "error", decision, error_code="tool_timeout")
+            duration_ms = int((time.monotonic() - started) * 1000)
+            self.audit.record(session_id, item.service_id, item.canonical_name, arguments, "error", decision, duration_ms=duration_ms, error_code="tool_timeout")
             raise GatewayError("tool_timeout", str(exc)) from exc
         except Exception as exc:
-            self.audit.record(session_id, item.service_id, item.canonical_name, arguments, "error", decision, error_code="tool_call_failed")
+            duration_ms = int((time.monotonic() - started) * 1000)
+            self.audit.record(session_id, item.service_id, item.canonical_name, arguments, "error", decision, duration_ms=duration_ms, error_code="tool_call_failed")
             raise GatewayError("tool_call_failed", str(exc)) from exc
 
 

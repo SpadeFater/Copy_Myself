@@ -9,7 +9,15 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
 
 
-DEFAULT_SKILLS_ROOT = Path(r"D:\CodexPlace\skills")
+def _default_skills_root() -> Path:
+    configured = os.getenv("COPY_MYSELF_SKILLS_ROOT")
+    if configured:
+        return Path(configured).expanduser()
+    if os.name == "nt":
+        return Path(r"D:\CodexPlace\skills")
+    return Path.home() / ".copy_myself" / "skills"
+
+
 _HOOK_NAMES = ("before_send", "after_send", "on_demand")
 _ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]+$")
 
@@ -33,7 +41,7 @@ class SkillRecord:
 
 class SkillCatalog:
     def __init__(self, root: str | Path | None = None) -> None:
-        self.root = Path(root) if root is not None else DEFAULT_SKILLS_ROOT
+        self.root = Path(root) if root is not None else _default_skills_root()
 
     def scan(self) -> tuple[SkillRecord, ...]:
         self.root.mkdir(parents=True, exist_ok=True)

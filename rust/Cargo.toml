@@ -1,0 +1,3 @@
+[workspace]
+members = ["builtin_mcp"]
+resolver = "2"

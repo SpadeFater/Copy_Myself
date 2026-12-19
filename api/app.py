@@ -46,7 +46,7 @@ app = create_app()
 def main() -> None:
     settings = load_settings()
     configure_logging(settings.log_level)
-    uvicorn.run("api.app:app", host="127.0.0.1", port=8000, reload=True)
+    uvicorn.run("api.app:app", host="127.0.0.1", port=8000)
 
 
 if __name__ == "__main__":

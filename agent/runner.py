@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from typing import Any
 
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
@@ -8,14 +9,21 @@ from langgraph.types import Command
 from agent.graph import build_graph
 from agent.state import create_initial_state
 from agent.tool_execution import ToolExecutionCoordinator
+from agent.trace import StepListener
 from llm.base import ModelClient
 from memory.base import MemoryStore
 
 
 class AgentRunner:
-    def __init__(self, memory: MemoryStore | None = None, coordinator: ToolExecutionCoordinator | None = None, model_client: ModelClient | None = None) -> None:
+    def __init__(
+        self,
+        memory: MemoryStore | None = None,
+        coordinator: ToolExecutionCoordinator | None = None,
+        model_client: ModelClient | None = None,
+        on_step: StepListener | None = None,
+    ) -> None:
         self.coordinator = coordinator or ToolExecutionCoordinator()
-        self.graph = build_graph(memory, self.coordinator, model_client, InMemorySaver())
+        self.graph = build_graph(memory, self.coordinator, model_client, InMemorySaver(), on_step=on_step)
 
     async def arun_state(self, user_input: str, session_id: str, skill_context: str = ""):
         await self.coordinator.client.start()

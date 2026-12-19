@@ -1,13 +1,19 @@
 from __future__ import annotations
 
-import hashlib
 import json
+import os
 import secrets
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 from .approvals import arguments_hash
+
+
+def _default_audit_path() -> Path:
+    config_dir = Path(os.getenv("COPY_MYSELF_CONFIG_DIR", Path.home() / ".copy_myself"))
+    return config_dir / "audit.jsonl"
 
 
 @dataclass(frozen=True)
@@ -31,11 +37,25 @@ class AuditRecord:
 
 
 class AuditLog:
-    def __init__(self) -> None:
+    MAX_RETAINED_RECORDS = 1000
+
+    def __init__(self, path: str | Path | None = None) -> None:
+        self.path = Path(path) if path is not None else _default_audit_path()
         self.records: list[AuditRecord] = []
 
     def record(self, session_id: str, service_id: str, tool: str, arguments: dict[str, Any], outcome: str, decision: str = "allowed", *, approval_required: bool = False, approval_id: str | None = None, duration_ms: int = 0, error_code: str | None = None) -> AuditRecord:
         safe = {key: ("<redacted>" if any(word in key.lower() for word in ("token", "secret", "password", "authorization", "api_key")) else value) for key, value in arguments.items()}
         item = AuditRecord(secrets.token_hex(12), session_id, service_id, tool, arguments_hash(arguments), json.dumps(safe, ensure_ascii=False, default=str), decision, datetime.now(timezone.utc).isoformat(), outcome, approval_required, approval_id, duration_ms, error_code)
         self.records.append(item)
+        if len(self.records) > self.MAX_RETAINED_RECORDS:
+            del self.records[: len(self.records) - self.MAX_RETAINED_RECORDS]
+        self._append(item)
         return item
+
+    def _append(self, item: AuditRecord) -> None:
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            with self.path.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(item.to_dict(), ensure_ascii=False, default=str) + "\n")
+        except OSError:
+            pass

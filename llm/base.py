@@ -3,16 +3,30 @@ from __future__ import annotations
 from typing import Any, Protocol, TypedDict
 
 
-class ChatMessage(TypedDict):
+class ChatMessage(TypedDict, total=False):
     role: str
-    content: str
+    content: str | None
+    tool_calls: list[dict[str, Any]]
+    tool_call_id: str
+    name: str
+
+
+class ToolCallRequest(TypedDict):
+    id: str
+    name: str
+    arguments: dict[str, Any]
 
 
 class ToolDecision(TypedDict):
-    tool_call: dict[str, Any] | None
     content: str | None
+    tool_calls: list[ToolCallRequest]
 
 
 class ModelClient(Protocol):
     def complete(self, messages: list[ChatMessage]) -> str:
         """Return assistant text for the provided message list."""
+
+
+class ToolCallingModelClient(ModelClient, Protocol):
+    def decide(self, messages: list[ChatMessage], tools: list[dict[str, Any]]) -> ToolDecision:
+        """Return model text plus zero or more tool calls for one ReAct step."""

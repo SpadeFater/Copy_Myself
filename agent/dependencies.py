@@ -9,26 +9,8 @@ from llm.openai_compatible import OpenAICompatibleClient
 from memory import GraphMemoryStore
 
 MEMORY_PATH_ENV = "COPY_MYSELF_MEMORY_PATH"
-FILESYSTEM_ROOTS_ENV = "COPY_MYSELF_FILESYSTEM_ROOTS"
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_MEMORY_PATH = PROJECT_ROOT / "memoryGraphData" / "memory_graph.sqlite3"
-
-
-def default_filesystem_roots() -> list[Path]:
-    roots = [Path.cwd()]
-    home = Path.home()
-    roots.extend(home / name for name in ("Desktop", "Documents", "Downloads"))
-    override = os.getenv(FILESYSTEM_ROOTS_ENV)
-    if override:
-        roots.extend(Path(item).expanduser() for item in override.split(os.pathsep) if item.strip())
-    unique_roots: list[Path] = []
-    seen: set[Path] = set()
-    for root in roots:
-        resolved = root.resolve()
-        if resolved not in seen:
-            unique_roots.append(resolved)
-            seen.add(resolved)
-    return unique_roots
 
 
 def build_model_client() -> ModelClient | None:

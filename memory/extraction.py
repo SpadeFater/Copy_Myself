@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+import uuid
 from dataclasses import dataclass, field
 from typing import Iterable
 
@@ -289,7 +290,7 @@ def extract_memory_node(
     return MemoryNode(
         user_input=user_input,
         assistant_response=assistant_response,
-        id=node_id or MemoryNode(user_input="", assistant_response="").id,
+        id=node_id or str(uuid.uuid4()),
         preference_memory=extracted.preference_memory,
         project_memory=extracted.project_memory,
         task_memory=extracted.task_memory,

@@ -1,16 +1,13 @@
 from __future__ import annotations
 
-import asyncio
+import json
 from pathlib import Path
-from urllib.parse import urlparse
-from uuid import uuid4
 
-from PyQt6.QtCore import QThread, QTimer, QSize, Qt, pyqtSignal
+from PyQt6.QtCore import QTimer, Qt
 from PyQt6.QtWidgets import (
     QComboBox,
     QDialog,
     QFrame,
-    QFormLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -21,42 +18,26 @@ from PyQt6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QSizePolicy,
-    QTabWidget,
+    QStackedWidget,
     QToolButton,
     QVBoxLayout,
     QWidget,
-    QStackedWidget,
-    QStyle,
-    QStyleOptionTab,
-    QStylePainter,
-    QTabBar,
 )
 
-from config import (
-    ModelProviderSettings,
-    delete_model_provider_setting,
-    import_mcp_service_setting,
-    import_model_provider_setting,
-    list_mcp_service_settings,
-    list_model_provider_settings,
-    load_settings,
-    rollback_model_provider_settings,
-    select_model_provider_model,
-)
-from llm.openai_compatible import fetch_available_models
-from llm.model_sync import ModelRefreshResult, refresh_model_provider
-from gui.view_model import ChatMessage, RunSummary, WorkbenchViewModel
+from config import list_model_provider_settings, load_settings, select_model_provider_model
 from gui.memory_graph import MemoryGraphPanel
+from gui.settings_dialog import SettingsDialog
 from gui.skills_dialog import SkillChip, SkillPickerDialog
 from gui.theme import WORKBENCH_QSS, apply_workbench_theme, fluent_icon
+from gui.view_model import ChatMessage, RunSummary, WorkbenchViewModel
 from gui.widgets import (
     AnimatedGradientFrame,
-    MESSAGE_BODY_MAX_HEIGHT,
     ChatListWidget,
     ChatMessageWidget,
     ExecutionStepWidget,
 )
-from agent.service import ChatRunResult, ChatService
+from gui.workers import ChatWorker
+from agent.service import ChatRunResult
 from skills.catalog import SkillCatalog, SkillRecord
 from skills.runtime import SkillExecutionError, SkillRuntime
 from skills.state import SkillState
@@ -65,507 +46,41 @@ from skills.state import SkillState
 THINKING_MESSAGE = "管家正在思考问题..."
 PENDING_RESPONSE_DELAY_MS = 60
 
-STAGE_LABELS = {
-    "load_memory": "读取记忆",
-    "classify_intent": "识别意图",
-    "select_tool": "调用大模型",
-    "run_tool": "调用工具",
-    "create_response": "整理响应",
-    "save_memory": "保存记忆",
+STEP_KIND_LABELS = {
+    "thought": "思考",
+    "tool_call": "调用工具",
+    "tool_result": "观察结果",
+    "final": "最终回答",
+    "error": "错误",
 }
-DEFAULT_GRAPH_STEPS = tuple(STAGE_LABELS)
+PHASE_LABELS = {
+    "agent_step": "思考",
+    "execute_tools": "调用工具",
+    "approval": "等待审批",
+}
 
 
-def stage_display_name(step_name: str) -> str:
-    return STAGE_LABELS.get(step_name, step_name)
+def step_display_title(step: dict) -> str:
+    kind = step.get("kind", "")
+    label = STEP_KIND_LABELS.get(kind, kind)
+    tool_name = step.get("tool_name")
+    if kind in {"tool_call", "tool_result"} and tool_name:
+        return f"{label} · {tool_name}"
+    return label
 
 
-class ChatWorker(QThread):
-    completed = pyqtSignal(object)
-    approval_required = pyqtSignal(object)
-    failed = pyqtSignal(str)
-    progress = pyqtSignal(str)
-    after_skill_hook_failed = pyqtSignal(str)
-
-    def __init__(
-        self,
-        message: str,
-        *,
-        skill_context: str = "",
-        after_send_records: tuple[SkillRecord, ...] = (),
-        skill_runtime: SkillRuntime | None = None,
-        parent: QWidget | None = None,
-    ) -> None:
-        super().__init__(parent)
-        self.message = message
-        self.skill_context = skill_context
-        self.after_send_records = after_send_records
-        self.skill_runtime = skill_runtime
-        self.session_id = f"gui-{uuid4().hex}"
-        self._loop: asyncio.AbstractEventLoop | None = None
-        self._decision: asyncio.Future[bool] | None = None
-
-    def run(self) -> None:
-        try:
-            asyncio.run(self._run_conversation())
-        except Exception as exc:
-            self.failed.emit(str(exc))
-
-    async def _run_conversation(self) -> None:
-        self._loop = asyncio.get_running_loop()
-        service = ChatService()
-        try:
-            self.progress.emit("select_tool")
-            result = await service.achat(self.message, self.session_id, self.skill_context)
-            while result.status == "pending_approval" and result.pending_approval is not None:
-                self._decision = self._loop.create_future()
-                self.progress.emit("run_tool")
-                self.approval_required.emit(result.pending_approval)
-                approved = await self._decision
-                result = await service.resume(result.pending_approval.approval_id, approved, self.session_id)
-            if result.tool_result is not None:
-                self.progress.emit("run_tool")
-            if self.skill_runtime is not None:
-                for record in self.after_send_records:
-                    try:
-                        self.skill_runtime.run_hook(record, "after_send", self.message, result.response)
-                    except SkillExecutionError as exc:
-                        self.after_skill_hook_failed.emit(str(exc))
-            self.progress.emit("create_response")
-            self.completed.emit(result)
-        finally:
-            await service.runner.close()
-
-    def decide(self, approved: bool) -> None:
-        if self._loop is not None and self._decision is not None and not self._decision.done():
-            self._loop.call_soon_threadsafe(self._decision.set_result, approved)
+def step_display_meta(step: dict) -> str:
+    kind = step.get("kind")
+    if kind == "tool_result":
+        return "成功" if step.get("ok") else "失败"
+    return f"第 {step.get('iteration', 1)} 轮"
 
 
-class ModelRefreshWorker(QThread):
-    completed = pyqtSignal(object)
-    failed = pyqtSignal(str)
-
-    def __init__(self, provider_name: str, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self.provider_name = provider_name
-
-    def run(self) -> None:
-        try:
-            self.completed.emit(refresh_model_provider(self.provider_name))
-        except Exception as exc:
-            self.failed.emit(str(exc))
-
-
-class HorizontalSettingsTabBar(QTabBar):
-    """Keep a west-side settings menu while painting labels left-to-right."""
-
-    def tabSizeHint(self, index: int) -> QSize:
-        size = super().tabSizeHint(index)
-        return QSize(max(112, size.height()), max(40, size.width()))
-
-    def paintEvent(self, event) -> None:  # type: ignore[no-untyped-def]
-        painter = QStylePainter(self)
-        for index in range(self.count()):
-            option = QStyleOptionTab()
-            self.initStyleOption(option, index)
-            option.shape = QTabBar.Shape.RoundedNorth
-            painter.drawControl(QStyle.ControlElement.CE_TabBarTab, option)
-
-
-class SettingsDialog(QDialog):
-    def __init__(self, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self.current_model_value = QLabel()
-        self.current_model_source = QLabel()
-        self.model_name_input = QLineEdit()
-        self.model_url_input = QLineEdit()
-        self.model_id_input = QLineEdit()
-        self.model_api_key_input = QLineEdit()
-        self.model_provider_input = QLineEdit("openai-compatible")
-        self.available_models_combo = QComboBox()
-        self.probe_models_button = QPushButton("探测模型")
-        self.refresh_model_button = QPushButton("更新上游模型")
-        self.rollback_model_button = QPushButton("回滚上次更新")
-        self.manual_model_button = QPushButton("手动填写模型名")
-        self.import_model_button = QPushButton("保存模型")
-        self.delete_model_button = QPushButton("删除模型")
-        self.model_providers = QListWidget()
-        self.mcp_name_input = QLineEdit()
-        self.mcp_url_input = QLineEdit()
-        self.mcp_transport_input = QComboBox()
-        self.mcp_command_input = QLineEdit()
-        self.mcp_args_input = QLineEdit()
-        self.import_mcp_button = QPushButton("导入外部 MCP")
-        self.mcp_services = QListWidget()
-        self.tabs = QTabWidget()
-        self.setObjectName("SettingsDialog")
-        self.tabs.setObjectName("SettingsTabs")
-        self.tabs.setTabBar(HorizontalSettingsTabBar())
-        self.tabs.setTabPosition(QTabWidget.TabPosition.West)
-        self.tabs.setDocumentMode(True)
-        self.model_providers.setObjectName("ModelProviderList")
-        self.mcp_services.setObjectName("McpServiceList")
-        for field in (
-            self.model_name_input,
-            self.model_url_input,
-            self.model_id_input,
-            self.model_api_key_input,
-            self.model_provider_input,
-            self.mcp_name_input,
-            self.mcp_url_input,
-            self.mcp_command_input,
-            self.mcp_args_input,
-        ):
-            field.setObjectName("SettingsInput")
-        self.mcp_transport_input.setObjectName("SettingsCombo")
-        self.available_models_combo.setObjectName("SettingsCombo")
-        self.probe_models_button.setObjectName("DialogSecondaryButton")
-        self.refresh_model_button.setObjectName("DialogSecondaryButton")
-        self.rollback_model_button.setObjectName("DialogSecondaryButton")
-        self.manual_model_button.setObjectName("DialogSecondaryButton")
-        self.import_model_button.setObjectName("DialogPrimaryButton")
-        self.delete_model_button.setObjectName("DialogSecondaryButton")
-        self.import_mcp_button.setObjectName("DialogPrimaryButton")
-
-        self.setWindowTitle("设置")
-        self.setModal(False)
-        self.resize(720, 520)
-
-        self._build_ui()
-        self.refresh()
-        self._model_refresh_worker: ModelRefreshWorker | None = None
-        self.probe_models_button.clicked.connect(self._probe_models)
-        self.refresh_model_button.clicked.connect(self._refresh_selected_model_provider)
-        self.rollback_model_button.clicked.connect(self._rollback_model_settings)
-        self.manual_model_button.clicked.connect(lambda checked=False: self._show_manual_model_input(True))
-        self.available_models_combo.currentTextChanged.connect(self._apply_probed_model)
-        self.import_model_button.clicked.connect(self._import_model)
-        self.delete_model_button.clicked.connect(self._delete_model)
-        self.import_mcp_button.clicked.connect(self._import_mcp_service)
-
-    def _build_ui(self) -> None:
-        root = QVBoxLayout(self)
-        root.setContentsMargins(12, 12, 12, 12)
-        root.setSpacing(8)
-
-        title = QLabel("设置")
-        title.setObjectName("DialogTitle")
-        subtitle = QLabel("模型、外部 MCP 与运行入口统一收纳")
-        subtitle.setObjectName("DialogSubtitle")
-        root.addWidget(title)
-        root.addWidget(subtitle)
-
-        model_status = QFrame()
-        model_status.setObjectName("SettingsStatus")
-        model_status_layout = QHBoxLayout(model_status)
-        model_status_layout.setContentsMargins(12, 8, 12, 8)
-        model_status_layout.setSpacing(10)
-        status_text = QLabel("当前模型")
-        status_text.setObjectName("SectionTitle")
-        status_column = QVBoxLayout()
-        status_column.setContentsMargins(0, 0, 0, 0)
-        status_column.setSpacing(2)
-        status_column.addWidget(self.current_model_value)
-        status_column.addWidget(self.current_model_source)
-        model_status_layout.addWidget(status_text)
-        model_status_layout.addLayout(status_column)
-        model_status_layout.addStretch()
-        root.addWidget(model_status)
-
-        model_tab = QWidget()
-        model_layout = QVBoxLayout(model_tab)
-        model_layout.setContentsMargins(0, 0, 0, 0)
-        model_layout.setSpacing(6)
-
-        model_form = QFrame()
-        model_form_layout = QFormLayout(model_form)
-        model_form_layout.setLabelAlignment(Qt.AlignmentFlag.AlignLeft)
-        model_form_layout.setFormAlignment(Qt.AlignmentFlag.AlignTop)
-        self.model_name_input.setPlaceholderText("显示名称，例如 Local Qwen")
-        self.model_url_input.setPlaceholderText("URL，例如 http://127.0.0.1:11434/v1")
-        self.model_id_input.setPlaceholderText("模型名字，例如 qwen2.5:7b 或 gpt-4.1-mini")
-        self.model_api_key_input.setPlaceholderText("API Key，可留空")
-        self.model_api_key_input.setEchoMode(QLineEdit.EchoMode.Password)
-        self.model_provider_input.setPlaceholderText("提供方类型，例如 openai-compatible")
-        model_form_layout.addRow("名称", self.model_name_input)
-        model_form_layout.addRow("URL", self.model_url_input)
-        model_form_layout.addRow("API Key", self.model_api_key_input)
-        model_form_layout.addRow("提供方", self.model_provider_input)
-        model_form_layout.addRow("可用模型", self.available_models_combo)
-        model_form_layout.addRow("模型", self.model_id_input)
-        self._set_form_field_hidden(model_form_layout, self.model_name_input, True)
-        self._set_form_field_hidden(model_form_layout, self.model_provider_input, True)
-        self._set_form_field_hidden(model_form_layout, self.available_models_combo, True)
-        self._set_form_field_hidden(model_form_layout, self.model_id_input, True)
-        model_layout.addWidget(model_form)
-        model_layout.addWidget(self.probe_models_button)
-        model_layout.addWidget(self.refresh_model_button)
-        model_layout.addWidget(self.rollback_model_button)
-        model_layout.addWidget(self.manual_model_button)
-        model_layout.addWidget(self.import_model_button)
-        model_layout.addWidget(self.delete_model_button)
-        self.model_providers.setMinimumHeight(140)
-        model_layout.addWidget(self.model_providers, stretch=1)
-
-        mcp_tab = QWidget()
-        mcp_layout = QVBoxLayout(mcp_tab)
-        mcp_layout.setContentsMargins(0, 0, 0, 0)
-        mcp_layout.setSpacing(6)
-
-        mcp_form = QFrame()
-        mcp_form_layout = QFormLayout(mcp_form)
-        mcp_form_layout.setLabelAlignment(Qt.AlignmentFlag.AlignLeft)
-        mcp_form_layout.setFormAlignment(Qt.AlignmentFlag.AlignTop)
-        self.mcp_name_input.setPlaceholderText("服务名称，例如 Filesystem MCP")
-        self.mcp_url_input.setPlaceholderText("URL 或 endpoint，例如 http://127.0.0.1:3000/mcp")
-        self.mcp_transport_input.addItems(["stdio", "http", "sse"])
-        self.mcp_command_input.setPlaceholderText("命令，可留空，例如 npx")
-        self.mcp_args_input.setPlaceholderText("参数，可留空，用空格分隔")
-        mcp_form_layout.addRow("名称", self.mcp_name_input)
-        mcp_form_layout.addRow("URL", self.mcp_url_input)
-        mcp_form_layout.addRow("传输", self.mcp_transport_input)
-        mcp_form_layout.addRow("命令", self.mcp_command_input)
-        mcp_form_layout.addRow("参数", self.mcp_args_input)
-        mcp_layout.addWidget(mcp_form)
-        mcp_layout.addWidget(self.import_mcp_button)
-        self.mcp_services.setMaximumHeight(88)
-        mcp_layout.addWidget(self.mcp_services)
-
-        self.tabs.addTab(model_tab, "模型")
-        self.tabs.addTab(mcp_tab, "MCP")
-        root.addWidget(self.tabs, stretch=1)
-
-        footer = QHBoxLayout()
-        footer.addStretch()
-        close_button = QPushButton("关闭")
-        close_button.setObjectName("DialogSecondaryButton")
-        close_button.clicked.connect(self.close)
-        footer.addWidget(close_button)
-        root.addLayout(footer)
-
-    def _set_form_field_hidden(self, form: QFormLayout, field: QWidget, hidden: bool) -> None:
-        label = form.labelForField(field)
-        if label is not None:
-            label.setHidden(hidden)
-        field.setHidden(hidden)
-
-    def refresh(self) -> None:
-        settings = load_settings()
-        self.current_model_value.setObjectName("CurrentModelValue")
-        self.current_model_source.setObjectName("ModelSourceValue")
-        self.current_model_value.setText(f"当前模型: {settings.model_name}")
-        self.current_model_source.setText(
-            f"配置值: {settings.configured_model_name} · 来源: {settings.model.source}"
-        )
-        self.tabs.setCurrentIndex(min(self.tabs.currentIndex(), self.tabs.count() - 1))
-        self._refresh_model_providers()
-        self._refresh_mcp_services()
-
-    def _refresh_model_providers(self) -> None:
-        self.model_providers.clear()
-        providers = list_model_provider_settings()
-        if not providers:
-            item = QListWidgetItem("暂无已导入模型")
-            item.setFlags(Qt.ItemFlag.ItemIsEnabled)
-            self.model_providers.addItem(item)
-            return
-        for provider in providers:
-            suffix = f" · {len(provider.available_models)} 个可用模型" if provider.available_models else ""
-            item = QListWidgetItem(f"{provider.name} · {provider.model_name} · {provider.base_url}{suffix}")
-            item.setData(Qt.ItemDataRole.UserRole, provider.name)
-            self.model_providers.addItem(item)
-
-    def _refresh_mcp_services(self) -> None:
-        self.mcp_services.clear()
-        services = list_mcp_service_settings()
-        if not services:
-            self.mcp_services.addItem("暂无已导入的 MCP 服务")
-            return
-        for service in services:
-            self.mcp_services.addItem(f"{service.name} · {service.transport} · {service.endpoint}")
-
-    def _import_model(self) -> None:
-        base_url = self.model_url_input.text().strip()
-        model_name = self.model_id_input.text().strip()
-        if not base_url or not model_name:
-            return
-        available_models = self._available_model_items()
-        if model_name not in available_models:
-            available_models = (*available_models, model_name)
-        import_model_provider_setting(
-            name=self.model_name_input.text().strip() or self._default_model_provider_name(base_url, model_name),
-            base_url=base_url,
-            model_name=model_name,
-            api_key=self.model_api_key_input.text().strip(),
-            provider=self.model_provider_input.text().strip() or "openai-compatible",
-            available_models=available_models,
-        )
-        for field in (
-            self.model_name_input,
-            self.model_url_input,
-            self.model_id_input,
-            self.model_api_key_input,
-        ):
-            field.clear()
-        self.available_models_combo.clear()
-        self._show_manual_model_input(False)
-        self._show_available_models(False)
-        self.refresh()
-        if isinstance(self.parent(), MainWindow):
-            self.parent()._refresh_model_selector()
-
-    def _delete_model(self) -> None:
-        item = self.model_providers.currentItem()
-        if item is None:
-            return
-        provider_name = item.data(Qt.ItemDataRole.UserRole)
-        if not provider_name:
-            return
-        result = QMessageBox.question(
-            self,
-            "删除模型",
-            f"确定删除模型配置“{provider_name}”吗？",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-        if result != QMessageBox.StandardButton.Yes:
-            return
-        delete_model_provider_setting(str(provider_name))
-        self.refresh()
-        parent = self.parent()
-        if isinstance(parent, MainWindow):
-            parent._refresh_model_selector()
-
-    def _refresh_selected_model_provider(self) -> None:
-        item = self.model_providers.currentItem()
-        provider_name = item.data(Qt.ItemDataRole.UserRole) if item is not None else None
-        if not provider_name:
-            QMessageBox.warning(self, "更新失败", "请先选择一个已保存的模型配置。")
-            return
-        if self._model_refresh_worker is not None and self._model_refresh_worker.isRunning():
-            return
-        self.refresh_model_button.setEnabled(False)
-        worker = ModelRefreshWorker(str(provider_name), self)
-        self._model_refresh_worker = worker
-        worker.completed.connect(self._on_model_refresh_completed)
-        worker.failed.connect(self._on_model_refresh_failed)
-        worker.finished.connect(lambda: worker.deleteLater())
-        worker.start()
-
-    def _on_model_refresh_completed(self, result: ModelRefreshResult) -> None:
-        self.refresh_model_button.setEnabled(True)
-        self._model_refresh_worker = None
-        self.refresh()
-        parent = self.parent()
-        if isinstance(parent, MainWindow):
-            parent._refresh_model_selector()
-        if result.current_model_available:
-            QMessageBox.information(self, "更新完成", f"已更新 {result.provider.name}，发现 {len(result.models)} 个模型。")
-        else:
-            detail = result.validation_error or "当前模型不在上游模型列表中。"
-            QMessageBox.warning(self, "当前模型不可用", f"已更新 {result.provider.name}，但当前模型不可用：{detail}")
-
-    def _on_model_refresh_failed(self, message: str) -> None:
-        self.refresh_model_button.setEnabled(True)
-        self._model_refresh_worker = None
-        QMessageBox.warning(self, "更新失败", message)
-
-    def _rollback_model_settings(self) -> None:
-        result = QMessageBox.question(
-            self,
-            "回滚模型配置",
-            "确定恢复上一次模型配置吗？",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-        if result != QMessageBox.StandardButton.Yes:
-            return
-        try:
-            restored = rollback_model_provider_settings()
-        except Exception as exc:
-            QMessageBox.warning(self, "回滚失败", str(exc))
-            return
-        self.refresh()
-        parent = self.parent()
-        if isinstance(parent, MainWindow):
-            parent._refresh_model_selector()
-        QMessageBox.information(self, "回滚完成", f"已恢复 {len(restored)} 个模型配置。")
-
-    def _probe_models(self) -> None:
-        name = self.model_name_input.text().strip() or "probe"
-        base_url = self.model_url_input.text().strip()
-        if not base_url:
-            QMessageBox.warning(self, "探测失败", "请先填写模型 URL。")
-            return
-        provider = ModelProviderSettings(
-            name=name,
-            base_url=base_url,
-            model_name=self.model_id_input.text().strip() or "probe",
-            api_key=self.model_api_key_input.text().strip(),
-            provider=self.model_provider_input.text().strip() or "openai-compatible",
-        )
-        try:
-            models = fetch_available_models(provider)
-        except Exception as exc:
-            self.available_models_combo.clear()
-            self._show_available_models(False)
-            self._show_manual_model_input(True)
-            QMessageBox.warning(self, "探测失败", str(exc))
-            return
-        self.available_models_combo.clear()
-        self.available_models_combo.addItems(list(models))
-        self._show_available_models(True)
-        self.model_id_input.setText(models[0])
-        self._show_manual_model_input(False)
-
-    def _apply_probed_model(self, model_name: str) -> None:
-        if model_name:
-            self.model_id_input.setText(model_name)
-
-    def _available_model_items(self) -> tuple[str, ...]:
-        models: list[str] = []
-        for index in range(self.available_models_combo.count()):
-            model = self.available_models_combo.itemText(index).strip()
-            if model and model not in models:
-                models.append(model)
-        return tuple(models)
-
-    def _show_available_models(self, visible: bool) -> None:
-        form = self.available_models_combo.parent().layout()
-        if isinstance(form, QFormLayout):
-            self._set_form_field_hidden(form, self.available_models_combo, not visible)
-
-    def _show_manual_model_input(self, visible: bool = True) -> None:
-        form = self.model_id_input.parent().layout()
-        if isinstance(form, QFormLayout):
-            self._set_form_field_hidden(form, self.model_id_input, not visible)
-
-    @staticmethod
-    def _default_model_provider_name(base_url: str, model_name: str) -> str:
-        host = urlparse(base_url).hostname or base_url.split("/")[0] or "model"
-        return f"{host} · {model_name}"
-
-    def _import_mcp_service(self) -> None:
-        name = self.mcp_name_input.text().strip()
-        endpoint = self.mcp_url_input.text().strip()
-        if not name or not endpoint:
-            return
-        args = tuple(part for part in self.mcp_args_input.text().split() if part)
-        import_mcp_service_setting(
-            endpoint,
-            name=name,
-            transport=self.mcp_transport_input.currentText(),
-            command=self.mcp_command_input.text().strip(),
-            args=args,
-        )
-        for field in (
-            self.mcp_name_input,
-            self.mcp_url_input,
-            self.mcp_command_input,
-            self.mcp_args_input,
-        ):
-            field.clear()
-        self.refresh()
+def step_display_detail(step: dict) -> str:
+    if step.get("kind") == "tool_call":
+        arguments = step.get("arguments")
+        return json.dumps(arguments, ensure_ascii=False) if arguments else ""
+    return str(step.get("text") or "")
 
 
 class MainWindow(QMainWindow):
@@ -603,6 +118,7 @@ class MainWindow(QMainWindow):
         self._chat_worker: ChatWorker | None = None
         self._approval_dialog: QMessageBox | None = None
         self._refreshing_model_selector = False
+        self._live_steps: list[dict] = []
 
         self.chat_list = ChatListWidget()
         self.model_selector = QComboBox()
@@ -714,51 +230,6 @@ class MainWindow(QMainWindow):
         )
         layout.addWidget(self.memory_graph_panel, stretch=1)
         return page
-
-    def _build_sidebar(self) -> QWidget:
-        sidebar = QFrame()
-        sidebar.setObjectName("Sidebar")
-        sidebar.setFixedWidth(208)
-        layout = QVBoxLayout(sidebar)
-        layout.setContentsMargins(18, 20, 18, 20)
-        layout.setSpacing(14)
-
-        brand_row = QHBoxLayout()
-        brand_row.setSpacing(10)
-        brand_mark = QLabel("CM")
-        brand_mark.setObjectName("BrandMark")
-        brand_mark.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        brand_mark.setFixedSize(32, 32)
-        brand_column = QVBoxLayout()
-        brand_column.setSpacing(0)
-        brand = QLabel("Copy_Myself")
-        brand.setObjectName("Brand")
-        brand_caption = QLabel("PERSONAL AGENT")
-        brand_caption.setObjectName("BrandCaption")
-        brand_column.addWidget(brand)
-        brand_column.addWidget(brand_caption)
-        brand_row.addWidget(brand_mark)
-        brand_row.addLayout(brand_column)
-        layout.addLayout(brand_row)
-
-        nav_section = QLabel("导航")
-        nav_section.setObjectName("SidebarSection")
-        layout.addWidget(nav_section)
-
-        nav_icons = {"工作台": "HOME", "设置": "SETTING"}
-        for text in ("工作台", "设置"):
-            button = QPushButton(text)
-            button.setObjectName("SidebarButton")
-            button.setIcon(fluent_icon(nav_icons[text]))
-            button.setCheckable(True)
-            button.setCursor(Qt.CursorShape.PointingHandCursor)
-            button.clicked.connect(lambda checked=False, name=text: self._handle_nav_click(name))
-            layout.addWidget(button)
-            self.nav_buttons[text] = button
-
-        self.nav_buttons["工作台"].setChecked(True)
-        layout.addStretch()
-        return sidebar
 
     def _build_center_panel(self) -> QWidget:
         panel = QWidget()
@@ -889,10 +360,15 @@ class MainWindow(QMainWindow):
         self.status_dot.style().polish(self.status_dot)
 
     def _show_progress(self, step_name: str) -> None:
-        self._set_status(f"正在{stage_display_name(step_name)}")
-        self._refresh_inspector(None, active_step=step_name)
+        self._set_status(f"正在{PHASE_LABELS.get(step_name, step_name)}")
         self.status_value.repaint()
         self.execution_list.viewport().repaint()
+
+    def _on_step_added(self, step: object) -> None:
+        if not isinstance(step, dict):
+            return
+        self._live_steps.append(step)
+        self._refresh_inspector(None, live_steps=self._live_steps)
 
     def _build_inspector(self) -> QWidget:
         inspector = QFrame()
@@ -985,14 +461,6 @@ class MainWindow(QMainWindow):
             return
         if self.settings_dialog is not None:
             self.settings_dialog.refresh()
-
-    def _select_builtin_tools(self) -> None:
-        self._set_status("内置工具入口已就绪", ready=True)
-        self.intent_value.setText("内置工具入口")
-
-    def _select_mcp_tools(self) -> None:
-        self._set_status("MCP 调用入口已就绪", ready=True)
-        self.intent_value.setText("MCP 调用入口")
 
     def _refresh_skill_catalog(self) -> None:
         self._skill_records = {
@@ -1153,9 +621,11 @@ class MainWindow(QMainWindow):
         self._pending_skill_context, self._pending_after_send_records = prepared
         self.input_box.clear()
         self._pending_message = clean_message
+        self._live_steps = []
         self.view_model.messages.append(ChatMessage(role="user", content=clean_message))
         self.view_model.messages.append(ChatMessage(role="assistant", content=THINKING_MESSAGE))
-        self._show_progress("select_tool")
+        self._show_progress("agent_step")
+        self._refresh_inspector(None, live_steps=self._live_steps)
         self.send_button.setEnabled(False)
         self.input_box.setEnabled(False)
         self._refresh_messages()
@@ -1178,13 +648,34 @@ class MainWindow(QMainWindow):
         worker.approval_required.connect(self._show_approval_dialog)
         worker.failed.connect(self._complete_worker_error)
         worker.progress.connect(self._show_progress)
+        worker.step_added.connect(self._on_step_added)
         worker.after_skill_hook_failed.connect(self._show_after_skill_error)
+        worker.finished.connect(self._on_chat_worker_finished)
         worker.finished.connect(worker.deleteLater)
         worker.start()
+
+    def _on_chat_worker_finished(self) -> None:
+        if self._chat_worker is self.sender():
+            self._chat_worker = None
+
+    def closeEvent(self, event) -> None:
+        worker = self._chat_worker
+        if worker is not None and worker.isRunning():
+            worker.decide(False)
+            if not worker.wait(3000):
+                self._set_status("后台任务仍在收尾，请稍候再关闭")
+                event.ignore()
+                return
+        if self.settings_dialog is not None and self.settings_dialog.isVisible():
+            if not self.settings_dialog.close():
+                event.ignore()
+                return
+        event.accept()
 
     def _complete_worker_result(self, result: ChatRunResult) -> None:
         pending_message = self._pending_message or result.message
         self._pending_message = None
+        self._live_steps = []
         self.temporary_skill_ids.clear()
         self._pending_skill_context = ""
         self._pending_after_send_records = ()
@@ -1192,12 +683,11 @@ class MainWindow(QMainWindow):
         summary = RunSummary(
             message=pending_message,
             response=result.response,
-            intent=result.intent,
-            display_intent=result.display_intent,
+            plan_summary=result.plan_summary,
             stage_label="agent就绪",
             tool_result=result.tool_result,
             memory_context=result.memory_context,
-            graph_steps=result.graph_steps,
+            steps=result.steps,
         )
         self.view_model.latest_run = summary
         if self.view_model.messages and self.view_model.messages[-1].content == THINKING_MESSAGE:
@@ -1213,9 +703,11 @@ class MainWindow(QMainWindow):
 
     def _complete_worker_error(self, message: str) -> None:
         self._pending_message = None
+        self._live_steps = []
         self.temporary_skill_ids.clear()
         self._pending_skill_context = ""
         self._pending_after_send_records = ()
+        self._refresh_inspector(None, live_steps=[])
         if self.view_model.messages and self.view_model.messages[-1].content == THINKING_MESSAGE:
             self.view_model.messages[-1] = ChatMessage(role="assistant", content=message)
         self.send_button.setEnabled(True)
@@ -1235,17 +727,6 @@ class MainWindow(QMainWindow):
         if self._chat_worker is not None:
             self._chat_worker.decide(approved)
         self._approval_dialog = None
-
-    def _remove_thinking_placeholder(self, message: str) -> None:
-        if len(self.view_model.messages) < 2:
-            return
-        user_message = self.view_model.messages[-2]
-        assistant_message = self.view_model.messages[-1]
-        if (
-            user_message == ChatMessage(role="user", content=message)
-            and assistant_message == ChatMessage(role="assistant", content=THINKING_MESSAGE)
-        ):
-            del self.view_model.messages[-2:]
 
     def _refresh_messages(self, follow_latest_body: bool = False) -> None:
         self.chat_list.clear()
@@ -1297,29 +778,28 @@ class MainWindow(QMainWindow):
         self,
         summary: RunSummary | None,
         *,
-        active_step: str | None = None,
+        live_steps: list[dict] | None = None,
     ) -> None:
         self.execution_list.clear()
-        steps = list(summary.graph_steps if summary else DEFAULT_GRAPH_STEPS)
-        has_tool = bool(summary and summary.tool_result is not None)
+        steps = list(summary.steps if summary else (live_steps or []))
         for index, step in enumerate(steps, start=1):
             item = QListWidgetItem()
-            is_active = summary is None and step == active_step
-            display_name = "无需调用工具" if summary and not has_tool and step == "run_tool" else stage_display_name(step)
-            if summary:
-                meta_text = "已跳过" if not has_tool and step == "run_tool" else "已完成"
-            else:
-                meta_text = "当前节点" if is_active else "等待请求" if active_step is None else "待执行"
             widget = ExecutionStepWidget(
                 index,
-                display_name,
-                active=is_active,
-                meta_text=meta_text,
+                step_display_title(step),
+                meta_text=step_display_meta(step),
+                detail=step_display_detail(step),
             )
             self.execution_list.addItem(item)
             self.execution_list.setItemWidget(item, widget)
             item.setSizeHint(widget.sizeHint())
-        self.intent_value.setText(summary.display_intent if summary else "暂无任务")
+        if summary is not None:
+            plan_text = summary.plan_summary or "暂无任务"
+        elif steps:
+            plan_text = next((str(step.get("text") or "") for step in steps if step.get("kind") in {"thought", "final"} and step.get("text")), "思考中…")
+        else:
+            plan_text = "暂无任务"
+        self.intent_value.setText(plan_text)
 
     def _open_settings_dialog(self) -> None:
         if self.settings_dialog is None:

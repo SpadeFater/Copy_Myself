@@ -67,54 +67,53 @@ class OpenAICompatibleClient(ModelClient):
             "messages": messages,
             "temperature": 0.2,
         }
-        request = Request(
-            f"{self.provider.base_url.rstrip('/')}/chat/completions",
-            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-            headers=self._headers(),
-            method="POST",
-        )
-        try:
-            with urlopen(request, timeout=self.timeout) as response:
-                body = response.read().decode("utf-8")
-        except (HTTPError, URLError, TimeoutError) as exc:
-            raise RuntimeError(str(exc)) from exc
-
-        data: Any = json.loads(body)
-        choices = data.get("choices") if isinstance(data, dict) else None
-        if not choices:
-            raise RuntimeError("Model response missing choices.")
-        message = choices[0].get("message", {}) if isinstance(choices[0], dict) else {}
-        content = message.get("content") if isinstance(message, dict) else None
+        message = self._request_message(payload)
+        content = message.get("content")
         if not isinstance(content, str) or not content.strip():
             raise RuntimeError("Model response missing assistant content.")
         return content.strip()
 
     def decide(self, messages: list[ChatMessage], tools: list[dict[str, Any]]) -> ToolDecision:
-        payload = {
+        payload: dict[str, Any] = {
             "model": self.provider.model_name,
             "messages": messages,
             "temperature": 0.2,
-            "tools": tools,
-            "tool_choice": "auto",
         }
+        if tools:
+            payload["tools"] = tools
+            payload["tool_choice"] = "auto"
         message = self._request_message(payload)
+        content = message.get("content")
+        text = content.strip() if isinstance(content, str) and content.strip() else None
         tool_calls = message.get("tool_calls") if isinstance(message, dict) else None
-        if isinstance(tool_calls, list) and tool_calls:
-            function = tool_calls[0].get("function", {}) if isinstance(tool_calls[0], dict) else {}
-            name = function.get("name") if isinstance(function, dict) else None
-            raw_arguments = function.get("arguments", "{}") if isinstance(function, dict) else "{}"
-            if not isinstance(name, str) or not name:
-                raise RuntimeError("Model tool call missing function name.")
-            try:
-                arguments = json.loads(raw_arguments) if isinstance(raw_arguments, str) else raw_arguments
-            except json.JSONDecodeError as exc:
-                raise RuntimeError("Model tool call arguments are not valid JSON.") from exc
-            if not isinstance(arguments, dict):
-                raise RuntimeError("Model tool call arguments must be an object.")
-            return {"tool_call": {"name": name, "arguments": arguments}, "content": None}
-
-        content = message.get("content") if isinstance(message, dict) else None
-        return {"tool_call": None, "content": content.strip() if isinstance(content, str) and content.strip() else None}
+        requests: list[dict[str, Any]] = []
+        if isinstance(tool_calls, list):
+            for index, item in enumerate(tool_calls, start=1):
+                if not isinstance(item, dict):
+                    continue
+                function = item.get("function", {})
+                if not isinstance(function, dict):
+                    continue
+                name = function.get("name")
+                if not isinstance(name, str) or not name:
+                    raise RuntimeError("Model tool call missing function name.")
+                raw_arguments = function.get("arguments", "{}")
+                try:
+                    if isinstance(raw_arguments, str):
+                        arguments = json.loads(raw_arguments) if raw_arguments.strip() else {}
+                    elif raw_arguments is None:
+                        arguments = {}
+                    else:
+                        arguments = raw_arguments
+                except json.JSONDecodeError as exc:
+                    raise RuntimeError("Model tool call arguments are not valid JSON.") from exc
+                if not isinstance(arguments, dict):
+                    raise RuntimeError("Model tool call arguments must be an object.")
+                call_id = item.get("id")
+                if not isinstance(call_id, str) or not call_id:
+                    call_id = f"call_{index}"
+                requests.append({"id": call_id, "name": name, "arguments": arguments})
+        return {"content": text, "tool_calls": requests}
 
     def _request_message(self, payload: dict[str, Any]) -> dict[str, Any]:
         request = Request(
@@ -126,10 +125,10 @@ class OpenAICompatibleClient(ModelClient):
         try:
             with urlopen(request, timeout=self.timeout) as response:
                 body = response.read().decode("utf-8")
-        except (HTTPError, URLError, TimeoutError) as exc:
+            data: Any = json.loads(body)
+        except (HTTPError, URLError, TimeoutError, OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise RuntimeError(str(exc)) from exc
 
-        data: Any = json.loads(body)
         choices = data.get("choices") if isinstance(data, dict) else None
         if not choices:
             raise RuntimeError("Model response missing choices.")

@@ -1,0 +1,16 @@
+[package]
+name = "copy-myself-builtin-mcp"
+version = "0.1.0"
+edition = "2021"
+description = "Copy_Myself built-in MCP tool server implemented in Rust."
+
+[[bin]]
+name = "copy-myself-builtin-mcp"
+path = "src/main.rs"
+
+[dependencies]
+chrono = "0.4"
+chrono-tz = "0.10"
+serde_json = "1"
+sha2 = "0.10"
+zip = { version = "2", default-features = false, features = ["deflate"] }

@@ -9,6 +9,8 @@ from pathlib import Path
 
 from .catalog import SkillRecord
 
+_ENV_WHITELIST = ("PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "PYTHONPATH")
+
 
 class SkillExecutionError(RuntimeError):
     """A Skill hook could not be safely completed."""
@@ -44,7 +46,7 @@ class SkillRuntime:
             return ""
         self._validate_script(record, script)
         payload = {"message": message, "workspace": str(self.workspace), "response": response}
-        environment = dict(os.environ)
+        environment = {key: os.environ[key] for key in _ENV_WHITELIST if key in os.environ}
         environment.update(
             {
                 "COPY_MYSELF_SKILL_MESSAGE": message,

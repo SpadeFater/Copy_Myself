@@ -137,6 +137,7 @@ class ExecutionStepWidget(QFrame):
         *,
         active: bool = False,
         meta_text: str | None = None,
+        detail: str | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -160,6 +161,13 @@ class ExecutionStepWidget(QFrame):
         text_layout.setSpacing(1)
         text_layout.addWidget(name)
         text_layout.addWidget(meta)
+        if detail:
+            detail_label = QLabel(detail)
+            detail_label.setObjectName("StepDetail")
+            detail_label.setWordWrap(True)
+            detail_label.setFixedWidth(200)
+            detail_label.setToolTip(detail)
+            text_layout.addWidget(detail_label)
 
         layout = QHBoxLayout(self)
         layout.setContentsMargins(4, 5, 4, 5)

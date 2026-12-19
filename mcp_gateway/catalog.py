@@ -29,10 +29,17 @@ class ToolCatalog:
         self._items[descriptor.model_name] = descriptor
 
     def replace_service(self, service_id: str, descriptors: list[ToolDescriptor]) -> None:
+        replacement: dict[str, ToolDescriptor] = {}
+        for item in descriptors:
+            if item.model_name in replacement:
+                raise ValueError("tool_name_collision")
+            replacement[item.model_name] = item
+        for key, item in self._items.items():
+            if item.service_id != service_id and key in replacement:
+                raise ValueError("tool_name_collision")
         for key in [key for key, item in self._items.items() if item.service_id == service_id]:
             del self._items[key]
-        for item in descriptors:
-            self.add(item)
+        self._items.update(replacement)
 
     def remove_service(self, service_id: str) -> None:
         for key in [key for key, item in self._items.items() if item.service_id == service_id]:
