@@ -27,6 +27,13 @@ class ModelClient(Protocol):
         """Return assistant text for the provided message list."""
 
 
+class EmbeddingClient(Protocol):
+    model_key: str
+
+    def embed(self, texts: list[str]) -> list[list[float]]:
+        """Return one embedding vector per input text."""
+
+
 class ToolCallingModelClient(ModelClient, Protocol):
     def decide(self, messages: list[ChatMessage], tools: list[dict[str, Any]]) -> ToolDecision:
         """Return model text plus zero or more tool calls for one ReAct step."""

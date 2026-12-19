@@ -25,14 +25,17 @@ from PyQt6.QtWidgets import (
 )
 
 from config import (
+    EmbeddingSettings,
     ModelProviderSettings,
     delete_model_provider_setting,
     import_mcp_service_setting,
     import_model_provider_setting,
     list_mcp_service_settings,
     list_model_provider_settings,
+    load_embedding_settings,
     load_settings,
     rollback_model_provider_settings,
+    save_embedding_settings,
 )
 from gui.workers import ModelProbeWorker, ModelRefreshWorker
 from llm.model_sync import ModelRefreshResult
@@ -64,6 +67,8 @@ class SettingsDialog(QDialog):
         self.model_id_input = QLineEdit()
         self.model_api_key_input = QLineEdit()
         self.model_provider_input = QLineEdit("openai-compatible")
+        self.embedding_model_input = QLineEdit()
+        self.embedding_backend_combo = QComboBox()
         self.available_models_combo = QComboBox()
         self.probe_models_button = QPushButton("探测模型")
         self.refresh_model_button = QPushButton("更新上游模型")
@@ -93,6 +98,7 @@ class SettingsDialog(QDialog):
             self.model_id_input,
             self.model_api_key_input,
             self.model_provider_input,
+            self.embedding_model_input,
             self.mcp_name_input,
             self.mcp_url_input,
             self.mcp_command_input,
@@ -101,6 +107,7 @@ class SettingsDialog(QDialog):
             field.setObjectName("SettingsInput")
         self.mcp_transport_input.setObjectName("SettingsCombo")
         self.available_models_combo.setObjectName("SettingsCombo")
+        self.embedding_backend_combo.setObjectName("SettingsCombo")
         self.probe_models_button.setObjectName("DialogSecondaryButton")
         self.refresh_model_button.setObjectName("DialogSecondaryButton")
         self.rollback_model_button.setObjectName("DialogSecondaryButton")
@@ -170,12 +177,18 @@ class SettingsDialog(QDialog):
         self.model_api_key_input.setPlaceholderText("API Key，可留空")
         self.model_api_key_input.setEchoMode(QLineEdit.EchoMode.Password)
         self.model_provider_input.setPlaceholderText("提供方类型，例如 openai-compatible")
+        self.embedding_model_input.setPlaceholderText("向量模型，可留空，例如 text-embedding-3-small")
         model_form_layout.addRow("名称", self.model_name_input)
         model_form_layout.addRow("URL", self.model_url_input)
         model_form_layout.addRow("API Key", self.model_api_key_input)
         model_form_layout.addRow("提供方", self.model_provider_input)
         model_form_layout.addRow("可用模型", self.available_models_combo)
         model_form_layout.addRow("模型", self.model_id_input)
+        self.embedding_backend_combo.addItem("本地模型（bge-small-zh-v1.5-int8）", "local")
+        self.embedding_backend_combo.addItem("远程 API（使用模型配置里的向量模型）", "remote")
+        self.embedding_backend_combo.currentIndexChanged.connect(self._save_embedding_backend)
+        model_form_layout.addRow("向量来源", self.embedding_backend_combo)
+        model_form_layout.addRow("向量模型", self.embedding_model_input)
         self._set_form_field_hidden(model_form_layout, self.model_name_input, True)
         self._set_form_field_hidden(model_form_layout, self.model_provider_input, True)
         self._set_form_field_hidden(model_form_layout, self.available_models_combo, True)
@@ -241,8 +254,25 @@ class SettingsDialog(QDialog):
             f"配置值: {settings.configured_model_name} · 来源: {settings.model.source}"
         )
         self.tabs.setCurrentIndex(min(self.tabs.currentIndex(), self.tabs.count() - 1))
+        embedding_settings = load_embedding_settings()
+        self.embedding_backend_combo.blockSignals(True)
+        backend_index = self.embedding_backend_combo.findData(embedding_settings.backend)
+        self.embedding_backend_combo.setCurrentIndex(backend_index if backend_index >= 0 else 0)
+        self.embedding_backend_combo.blockSignals(False)
         self._refresh_model_providers()
         self._refresh_mcp_services()
+
+    def _save_embedding_backend(self, *_args: object) -> None:
+        backend = self.embedding_backend_combo.currentData()
+        if not isinstance(backend, str):
+            return
+        current = load_embedding_settings()
+        save_embedding_settings(
+            EmbeddingSettings(
+                backend=backend,
+                local_model_dir=current.local_model_dir,
+            )
+        )
 
     def _refresh_model_providers(self) -> None:
         self.model_providers.clear()
@@ -282,12 +312,14 @@ class SettingsDialog(QDialog):
             api_key=self.model_api_key_input.text().strip(),
             provider=self.model_provider_input.text().strip() or "openai-compatible",
             available_models=available_models,
+            embedding_model=self.embedding_model_input.text().strip(),
         )
         for field in (
             self.model_name_input,
             self.model_url_input,
             self.model_id_input,
             self.model_api_key_input,
+            self.embedding_model_input,
         ):
             field.clear()
         self.available_models_combo.clear()

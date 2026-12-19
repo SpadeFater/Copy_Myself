@@ -16,7 +16,12 @@ def load_memory_context(state: ButlerState, memory: MemoryStore) -> ButlerState:
 def save_memory_context(state: ButlerState, memory: MemoryStore) -> ButlerState:
     if state.get("response"):
         if hasattr(memory, "save_exchange"):
-            memory.save_exchange(state["user_input"], state["response"] or "", source="agent")
+            memory.save_exchange(
+                state["user_input"],
+                state["response"] or "",
+                session=state.get("session_id"),
+                source="agent",
+            )
         else:
             memory.save("user", state["user_input"])
             memory.save("assistant", state["response"] or "")

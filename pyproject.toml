@@ -12,9 +12,12 @@ dependencies = [
     "fastapi>=0.115.0",
     "langgraph>=0.2.0",
     "mcp>=1.29.0,<2.0",
+    "numpy>=1.26.0",
+    "onnxruntime>=1.20.0",
     "PyQt6>=6.7.0",
     "PyQt6-Fluent-Widgets>=1.11,<2.0",
     "pydantic-settings>=2.4.0",
+    "tokenizers>=0.20.0",
     "uvicorn[standard]>=0.30.0",
 ]
 

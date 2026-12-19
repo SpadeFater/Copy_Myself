@@ -22,6 +22,10 @@ CURRENT_MODEL_ENV_VARS = (
 CONFIG_DIR_ENV = "COPY_MYSELF_CONFIG_DIR"
 MODEL_SETTINGS_PATH_ENV = "COPY_MYSELF_MODEL_SETTINGS_PATH"
 MCP_SERVICES_PATH_ENV = "COPY_MYSELF_MCP_SERVICES_PATH"
+EMBEDDING_SETTINGS_PATH_ENV = "COPY_MYSELF_EMBEDDING_SETTINGS_PATH"
+EMBEDDING_BACKEND_ENV = "COPY_MYSELF_EMBEDDING_BACKEND"
+EMBEDDING_MODEL_DIR_ENV = "COPY_MYSELF_EMBEDDING_MODEL_DIR"
+VALID_EMBEDDING_BACKENDS = ("local", "remote")
 
 
 def _clean_text(value: object | None) -> str | None:
@@ -63,6 +67,13 @@ def default_mcp_services_path() -> Path:
     if override is not None:
         return Path(override).expanduser()
     return _config_dir() / "mcp_services.json"
+
+
+def default_embedding_settings_path() -> Path:
+    override = _clean_text(os.getenv(EMBEDDING_SETTINGS_PATH_ENV))
+    if override is not None:
+        return Path(override).expanduser()
+    return _config_dir() / "embedding.json"
 
 
 def _ensure_parent_directory(path: Path) -> None:
@@ -144,6 +155,7 @@ class ModelProviderSettings:
     headers: dict[str, str] = field(default_factory=dict)
     available_models: tuple[str, ...] = ()
     enabled: bool = True
+    embedding_model: str = ""
 
     def __post_init__(self) -> None:
         name = _clean_text(self.name)
@@ -164,6 +176,7 @@ class ModelProviderSettings:
         object.__setattr__(self, "headers", _coerce_string_mapping(self.headers))
         object.__setattr__(self, "available_models", _coerce_unique_strings(self.available_models))
         object.__setattr__(self, "enabled", bool(self.enabled))
+        object.__setattr__(self, "embedding_model", _clean_text(self.embedding_model) or "")
 
     @property
     def current_model(self) -> str:
@@ -179,6 +192,7 @@ class ModelProviderSettings:
             "headers": dict(self.headers),
             "available_models": list(self.available_models),
             "enabled": self.enabled,
+            "embedding_model": self.embedding_model,
         }
 
     @classmethod
@@ -192,6 +206,7 @@ class ModelProviderSettings:
             headers=_coerce_string_mapping(data.get("headers")),
             available_models=_coerce_unique_strings(data.get("available_models")),
             enabled=bool(data.get("enabled", True)),
+            embedding_model=str(data.get("embedding_model", "") or ""),
         )
 
 
@@ -283,6 +298,72 @@ class McpServiceSettings:
 
 
 @dataclass(frozen=True)
+class EmbeddingSettings:
+    backend: str = "local"
+    local_model_dir: str = ""
+
+    def __post_init__(self) -> None:
+        backend = (_clean_text(self.backend) or "local").lower()
+        if backend not in VALID_EMBEDDING_BACKENDS:
+            allowed = ", ".join(VALID_EMBEDDING_BACKENDS)
+            raise ValueError(f"Embedding backend must be one of: {allowed}")
+        object.__setattr__(self, "backend", backend)
+        object.__setattr__(self, "local_model_dir", _clean_text(self.local_model_dir) or "")
+
+    def to_record(self) -> dict[str, str]:
+        return {
+            "backend": self.backend,
+            "local_model_dir": self.local_model_dir,
+        }
+
+
+def load_embedding_settings(path: str | Path | None = None) -> EmbeddingSettings:
+    store_path = Path(path) if path is not None else default_embedding_settings_path()
+    record: Mapping[str, Any] = {}
+    if store_path.exists():
+        raw = store_path.read_text(encoding="utf-8").strip()
+        if raw:
+            data = json.loads(raw)
+            if not isinstance(data, Mapping):
+                raise ValueError(f"{store_path} must contain a JSON object.")
+            record = data
+    backend = _clean_text(os.getenv(EMBEDDING_BACKEND_ENV)) or _clean_text(
+        record.get("backend")
+    ) or "local"
+    local_model_dir = _clean_text(os.getenv(EMBEDDING_MODEL_DIR_ENV)) or _clean_text(
+        record.get("local_model_dir")
+    ) or ""
+    return EmbeddingSettings(
+        backend=backend,
+        local_model_dir=local_model_dir,
+    )
+
+
+def save_embedding_settings(
+    settings: EmbeddingSettings | Mapping[str, Any],
+    path: str | Path | None = None,
+) -> EmbeddingSettings:
+    if isinstance(settings, EmbeddingSettings):
+        normalized = settings
+    elif isinstance(settings, Mapping):
+        normalized = EmbeddingSettings(
+            backend=settings.get("backend", "local"),
+            local_model_dir=settings.get("local_model_dir", ""),
+        )
+    else:
+        raise TypeError("EmbeddingSettings or mapping is required.")
+    store_path = Path(path) if path is not None else default_embedding_settings_path()
+    _ensure_parent_directory(store_path)
+    temporary_path = store_path.with_name(f".{store_path.name}.tmp")
+    temporary_path.write_text(
+        json.dumps(normalized.to_record(), ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    os.replace(temporary_path, store_path)
+    return normalized
+
+
+@dataclass(frozen=True)
 class Settings:
     app_name: str = DEFAULT_APP_NAME
     log_level: str = DEFAULT_LOG_LEVEL
@@ -347,6 +428,7 @@ def import_model_provider_setting(
     headers: Mapping[str, str] | None = None,
     available_models: Iterable[str] = (),
     enabled: bool = True,
+    embedding_model: str = "",
 ) -> ModelProviderSettings:
     return import_model_provider_settings(
         ModelProviderSettings(
@@ -358,6 +440,7 @@ def import_model_provider_setting(
             headers=dict(headers or {}),
             available_models=tuple(available_models),
             enabled=enabled,
+            embedding_model=embedding_model,
         )
     )
 
@@ -406,6 +489,7 @@ def select_model_provider_model(
                 headers=provider.headers,
                 available_models=provider.available_models,
                 enabled=provider.enabled,
+                embedding_model=provider.embedding_model,
             )
         else:
             remaining.append(provider)
@@ -440,6 +524,7 @@ def update_model_provider_models(
             headers=provider.headers,
             available_models=normalized_models,
             enabled=provider.enabled,
+            embedding_model=provider.embedding_model,
         )
         providers[index] = updated
         break

@@ -1,133 +1,167 @@
 from __future__ import annotations
 
 import json
-import re
+import logging
+import math
 import sqlite3
+import struct
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterable, Mapping
+from typing import Any
 
+from llm.base import EmbeddingClient
 from memory.extraction import extract_memory_node
 from memory.models import MemoryEdge, MemoryNode
 
+logger = logging.getLogger(__name__)
 
-_TOKEN_PATTERN = re.compile(r"[a-z0-9_]+|[\u4e00-\u9fff]", re.IGNORECASE)
-_STOPWORDS = {
-    "a",
-    "an",
-    "and",
-    "are",
-    "as",
-    "be",
-    "by",
-    "for",
-    "from",
-    "in",
-    "is",
-    "it",
-    "of",
-    "on",
-    "or",
-    "project",
-    "task",
-    "the",
-    "this",
-    "to",
-    "with",
-}
-_SUPPORT_TERMS = (
-    "agree",
-    "confirmed",
-    "done",
-    "implemented",
-    "keep",
-    "recorded",
-    "review",
-    "understood",
-    "will",
+SCHEMA_VERSION = 2
+
+_EXPANDABLE_RELATIONS = frozenset(
+    {
+        "semantic_similarity",
+        "same_project",
+        "same_task",
+        "preference_relation",
+        "support",
+    }
 )
-_CONTRADICTION_TERMS = (
-    "cannot",
-    "contradict",
-    "do not",
-    "don't",
-    "instead",
-    "must not",
-    "never",
-    "no longer",
-    "not",
+VECTOR_EDGE_THRESHOLD = 0.75
+VECTOR_RETRIEVAL_THRESHOLD = 0.35
+EMBEDDING_BATCH_SIZE = 64
+
+_SCHEMA_STATEMENTS = (
+    """
+    CREATE TABLE IF NOT EXISTS memory_nodes (
+        id TEXT PRIMARY KEY,
+        user_input TEXT NOT NULL,
+        assistant_response TEXT NOT NULL,
+        preference_memory TEXT NOT NULL,
+        project_memory TEXT NOT NULL,
+        task_memory TEXT NOT NULL,
+        episode_memory TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        tags TEXT NOT NULL,
+        importance REAL NOT NULL,
+        confidence REAL NOT NULL,
+        created_at TEXT NOT NULL,
+        session TEXT,
+        source TEXT NOT NULL,
+        metadata TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS memory_embeddings (
+        node_id TEXT PRIMARY KEY,
+        model TEXT NOT NULL,
+        dim INTEGER NOT NULL,
+        vector BLOB NOT NULL,
+        updated_at TEXT NOT NULL,
+        FOREIGN KEY (node_id) REFERENCES memory_nodes(id) ON DELETE CASCADE
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS memory_edges (
+        from_node TEXT NOT NULL,
+        to_node TEXT NOT NULL,
+        relation TEXT NOT NULL,
+        weight REAL NOT NULL,
+        reason TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (from_node, to_node, relation),
+        FOREIGN KEY (from_node) REFERENCES memory_nodes(id) ON DELETE CASCADE,
+        FOREIGN KEY (to_node) REFERENCES memory_nodes(id) ON DELETE CASCADE
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_memory_embeddings_model ON memory_embeddings(model)",
+    "CREATE INDEX IF NOT EXISTS idx_memory_edges_from ON memory_edges(from_node)",
+    "CREATE INDEX IF NOT EXISTS idx_memory_edges_to ON memory_edges(to_node)",
 )
-_SUPERSESSION_TERMS = (
-    "new decision",
-    "replace",
-    "replaced",
-    "supersede",
-    "superseded",
-    "updated",
-)
-_RELATION_NOISE = {"episode", "user_assistant_exchange"}
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
 
 
 def _json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True)
 
 
-def _tokens(value: str) -> set[str]:
-    return {
-        token
-        for token in _TOKEN_PATTERN.findall(value.lower())
-        if token not in _STOPWORDS
-    }
+def _embedding_text(node: MemoryNode) -> str:
+    parts = (node.user_input.strip(), node.assistant_response.strip())
+    return "\n".join(part for part in parts if part)
 
 
-def _text_from_mapping(value: Mapping[str, Any]) -> str:
-    pieces: list[str] = []
-    for item in value.values():
-        if isinstance(item, Mapping):
-            pieces.append(_text_from_mapping(item))
-        elif isinstance(item, list):
-            pieces.extend(str(part) for part in item)
-        elif item is not None:
-            pieces.append(str(item))
-    return " ".join(pieces)
+def _normalize_vector(raw: Any) -> list[float] | None:
+    if not isinstance(raw, (list, tuple)) or not raw:
+        return None
+    values: list[float] = []
+    for item in raw:
+        if isinstance(item, bool) or not isinstance(item, (int, float)):
+            return None
+        number = float(item)
+        if not math.isfinite(number):
+            return None
+        values.append(number)
+    norm = math.sqrt(sum(value * value for value in values))
+    if norm == 0.0:
+        return None
+    return [value / norm for value in values]
 
 
-def _bucket_text(node: MemoryNode) -> str:
-    return " ".join(
-        (
-            _text_from_mapping(node.preference_memory.to_dict()),
-            _text_from_mapping(node.project_memory.to_dict()),
-            _text_from_mapping(node.task_memory.to_dict()),
-            _text_from_mapping(node.episode_memory.to_dict()),
-        )
-    )
+def _pack_vector(vector: list[float]) -> bytes:
+    return struct.pack(f"<{len(vector)}f", *vector)
 
 
-def _node_text(node: MemoryNode) -> str:
-    return " ".join(
-        (
-            node.user_input,
-            node.assistant_response,
-            node.summary,
-            " ".join(node.tags),
-            _bucket_text(node),
-        )
-    )
+def _unpack_vector(blob: Any, dim: int) -> list[float] | None:
+    if not isinstance(blob, (bytes, bytearray, memoryview)):
+        return None
+    if dim <= 0 or len(blob) != dim * 4:
+        return None
+    try:
+        values = list(struct.unpack(f"<{dim}f", bytes(blob)))
+    except struct.error:
+        return None
+    if not all(math.isfinite(value) for value in values):
+        return None
+    return _normalize_vector(values)
 
 
-def _bucket_terms(node: MemoryNode, bucket: str) -> set[str]:
-    value = getattr(node, bucket).to_dict()
-    return _tokens(_text_from_mapping(value))
+def _dot_similarity(left: list[float], right: list[float]) -> float:
+    if not left or len(left) != len(right):
+        return 0.0
+    dot = sum(a * b for a, b in zip(left, right))
+    return max(-1.0, min(1.0, dot))
 
 
-def _shared(left: Iterable[str], right: Iterable[str]) -> set[str]:
-    return set(left) & set(right)
-
-
-def _contains_signal(text: str, phrases: Iterable[str]) -> bool:
-    return any(
-        re.search(rf"\b{re.escape(phrase)}\b", text, flags=re.IGNORECASE)
-        for phrase in phrases
-    )
+def _fact_lines(node: MemoryNode) -> list[str]:
+    lines: list[str] = []
+    preference = node.preference_memory
+    preference_parts = [
+        *preference.preferences,
+        *preference.habits,
+        *preference.response_style,
+    ]
+    if preference.language:
+        preference_parts.append(f"语言={preference.language}")
+    if preference_parts:
+        lines.append("偏好: " + "; ".join(preference_parts))
+    project = node.project_memory
+    project_parts = [
+        *project.facts,
+        *project.constraints,
+        *project.decisions,
+        *project.direction,
+    ]
+    if project_parts:
+        lines.append("项目: " + "; ".join(project_parts))
+    task = node.task_memory
+    task_parts = [*task.active_tasks, *task.milestones, *task.next_actions]
+    if task.status:
+        task_parts.append(f"状态={task.status}")
+    if task_parts:
+        lines.append("任务: " + "; ".join(task_parts))
+    return [line.replace("\n", " ")[:240] for line in lines]
 
 
 class GraphMemoryStore:
@@ -135,8 +169,14 @@ class GraphMemoryStore:
 
     MAX_EDGE_CANDIDATES = 500
 
-    def __init__(self, path: str | Path) -> None:
+    def __init__(
+        self,
+        path: str | Path,
+        *,
+        embedder: EmbeddingClient | None = None,
+    ) -> None:
         self.path = str(path)
+        self._embedder = embedder
         self._is_file_database = self.path != ":memory:"
         if self.path != ":memory:":
             database_path = Path(self.path)
@@ -153,129 +193,115 @@ class GraphMemoryStore:
             self._connection.execute("PRAGMA journal_mode = WAL")
 
     def _initialize_schema(self) -> None:
-        self._migrate_legacy_schema()
-        self._connection.executescript(
-            """
-            CREATE TABLE IF NOT EXISTS memory_nodes (
-                id TEXT PRIMARY KEY,
-                user_input TEXT NOT NULL,
-                assistant_response TEXT NOT NULL,
-                preference_memory TEXT NOT NULL,
-                project_memory TEXT NOT NULL,
-                task_memory TEXT NOT NULL,
-                episode_memory TEXT NOT NULL,
-                summary TEXT NOT NULL,
-                tags TEXT NOT NULL,
-                importance REAL NOT NULL,
-                confidence REAL NOT NULL,
-                created_at TEXT NOT NULL,
-                session TEXT,
-                source TEXT NOT NULL,
-                metadata TEXT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS memory_edges (
-                from_node TEXT NOT NULL,
-                to_node TEXT NOT NULL,
-                relation TEXT NOT NULL,
-                weight REAL NOT NULL,
-                reason TEXT NOT NULL,
-                created_at TEXT NOT NULL,
-                PRIMARY KEY (from_node, to_node, relation),
-                FOREIGN KEY (from_node) REFERENCES memory_nodes(id) ON DELETE CASCADE,
-                FOREIGN KEY (to_node) REFERENCES memory_nodes(id) ON DELETE CASCADE
-            );
-
-            CREATE INDEX IF NOT EXISTS idx_memory_edges_from
-                ON memory_edges(from_node);
-            CREATE INDEX IF NOT EXISTS idx_memory_edges_to
-                ON memory_edges(to_node);
-            """
-        )
+        version = self._connection.execute("PRAGMA user_version").fetchone()[0]
+        if version < SCHEMA_VERSION and self._table_exists("memory_nodes"):
+            self._backup_before_migration()
+            self._rebuild_from_legacy_schema()
+        else:
+            self._create_schema()
+        self._connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         self._connection.commit()
 
-    def _migrate_legacy_schema(self) -> None:
-        node_columns = self._table_columns("memory_nodes")
-        if node_columns and "preference_memory_json" in node_columns:
-            with self._connection:
-                self._connection.execute("ALTER TABLE memory_nodes RENAME TO memory_nodes_legacy")
-                self._create_current_nodes_table()
-                self._connection.execute(
-                    """
-                    INSERT INTO memory_nodes (
-                        id, user_input, assistant_response,
-                        preference_memory, project_memory, task_memory, episode_memory,
-                        summary, tags, importance, confidence, created_at,
-                        session, source, metadata
-                    )
-                    SELECT
-                        id, user_input, assistant_response,
-                        preference_memory_json, project_memory_json,
-                        task_memory_json, episode_memory_json,
-                        summary, tags_json, importance, confidence, created_at,
-                        session_id, source, '{}'
-                    FROM memory_nodes_legacy
-                    """
-                )
+    def _create_schema(self) -> None:
+        for statement in _SCHEMA_STATEMENTS:
+            self._connection.execute(statement)
 
-        edge_columns = self._table_columns("memory_edges")
-        if edge_columns and "from_node_id" in edge_columns:
-            with self._connection:
-                self._connection.execute("ALTER TABLE memory_edges RENAME TO memory_edges_legacy")
-                self._create_current_edges_table()
-                self._connection.execute(
-                    """
-                    INSERT OR IGNORE INTO memory_edges (
-                        from_node, to_node, relation, weight, reason, created_at
-                    )
-                    SELECT
-                        from_node_id, to_node_id, relation, weight, reason, created_at
-                    FROM memory_edges_legacy
-                    """
-                )
+    def _table_exists(self, table_name: str) -> bool:
+        row = self._connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+            (table_name,),
+        ).fetchone()
+        return row is not None
 
-    def _table_columns(self, table_name: str) -> set[str]:
-        rows = self._connection.execute(f"PRAGMA table_info({table_name})").fetchall()
-        return {row["name"] for row in rows}
+    def _backup_before_migration(self) -> None:
+        if not self._is_file_database:
+            return
+        database_path = Path(self.path)
+        backup_path = database_path.with_name(f"{database_path.name}.v1.bak")
+        if backup_path.exists():
+            return
+        backup_connection = sqlite3.connect(backup_path)
+        try:
+            self._connection.backup(backup_connection)
+        finally:
+            backup_connection.close()
 
-    def _create_current_nodes_table(self) -> None:
-        self._connection.execute(
-            """
-            CREATE TABLE memory_nodes (
-                id TEXT PRIMARY KEY,
-                user_input TEXT NOT NULL,
-                assistant_response TEXT NOT NULL,
-                preference_memory TEXT NOT NULL,
-                project_memory TEXT NOT NULL,
-                task_memory TEXT NOT NULL,
-                episode_memory TEXT NOT NULL,
-                summary TEXT NOT NULL,
-                tags TEXT NOT NULL,
-                importance REAL NOT NULL,
-                confidence REAL NOT NULL,
-                created_at TEXT NOT NULL,
-                session TEXT,
-                source TEXT NOT NULL,
-                metadata TEXT NOT NULL
+    def _rebuild_from_legacy_schema(self) -> None:
+        rows = self._connection.execute("SELECT * FROM memory_nodes").fetchall()
+        migrated = [self._migrate_node_row(row) for row in rows]
+        self._connection.execute("BEGIN IMMEDIATE")
+        try:
+            self._connection.execute("DROP TABLE IF EXISTS memory_edges")
+            self._connection.execute("DROP TABLE IF EXISTS memory_embeddings")
+            self._connection.execute("DROP TABLE IF EXISTS memory_nodes_v1_legacy")
+            self._connection.execute(
+                "ALTER TABLE memory_nodes RENAME TO memory_nodes_v1_legacy"
             )
-            """
-        )
-
-    def _create_current_edges_table(self) -> None:
-        self._connection.execute(
-            """
-            CREATE TABLE memory_edges (
-                from_node TEXT NOT NULL,
-                to_node TEXT NOT NULL,
-                relation TEXT NOT NULL,
-                weight REAL NOT NULL,
-                reason TEXT NOT NULL,
-                created_at TEXT NOT NULL,
-                PRIMARY KEY (from_node, to_node, relation),
-                FOREIGN KEY (from_node) REFERENCES memory_nodes(id) ON DELETE CASCADE,
-                FOREIGN KEY (to_node) REFERENCES memory_nodes(id) ON DELETE CASCADE
+            for statement in _SCHEMA_STATEMENTS:
+                self._connection.execute(statement)
+            self._connection.executemany(
+                """
+                INSERT INTO memory_nodes (
+                    id, user_input, assistant_response,
+                    preference_memory, project_memory, task_memory, episode_memory,
+                    summary, tags, importance, confidence, created_at,
+                    session, source, metadata
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                migrated,
             )
-            """
+            self._connection.execute("DROP TABLE memory_nodes_v1_legacy")
+        except Exception:
+            self._connection.rollback()
+            raise
+        else:
+            self._connection.commit()
+
+    @staticmethod
+    def _migrate_node_row(row: sqlite3.Row) -> tuple[Any, ...]:
+        columns = set(row.keys())
+
+        def pick(*names: str, default: Any = None) -> Any:
+            for name in names:
+                if name not in columns:
+                    continue
+                value = row[name]
+                if value is not None:
+                    return value
+            return default
+
+        def bucket(name: str) -> str:
+            raw = pick(name, f"{name}_json", default="{}")
+            if not isinstance(raw, str) or not raw.strip():
+                return "{}"
+            try:
+                parsed = json.loads(raw)
+            except json.JSONDecodeError:
+                return "{}"
+            return raw if isinstance(parsed, dict) else "{}"
+
+        tags_raw = pick("tags", "tags_json", default="[]")
+        if not isinstance(tags_raw, str) or not tags_raw.strip():
+            tags_raw = "[]"
+        metadata_raw = pick("metadata", default="{}")
+        if not isinstance(metadata_raw, str) or not metadata_raw.strip():
+            metadata_raw = "{}"
+        return (
+            pick("id", default=""),
+            pick("user_input", default=""),
+            pick("assistant_response", default=""),
+            bucket("preference_memory"),
+            bucket("project_memory"),
+            bucket("task_memory"),
+            bucket("episode_memory"),
+            pick("summary", default=""),
+            tags_raw,
+            pick("importance", default=0.5),
+            pick("confidence", default=0.5),
+            pick("created_at", default=_utc_now()),
+            pick("session", "session_id"),
+            pick("source", default="legacy"),
+            metadata_raw,
         )
 
     def close(self) -> None:
@@ -304,6 +330,19 @@ class GraphMemoryStore:
         return self.save_node(node)
 
     def save_node(self, node: MemoryNode) -> MemoryNode:
+        model_key = self._embedder_key()
+        node_embedding = self._embed_text(_embedding_text(node))
+        existing_rows = self._connection.execute(
+            "SELECT * FROM memory_nodes WHERE id <> ? ORDER BY rowid DESC LIMIT ?",
+            (node.id, self.MAX_EDGE_CANDIDATES),
+        ).fetchall()
+        existing_nodes = [self._node_from_row(row) for row in existing_rows]
+        existing_embeddings: dict[str, list[float]] = {}
+        backfilled = False
+        if node_embedding is not None:
+            existing_embeddings, backfilled = self._ensure_embeddings(
+                existing_nodes, model_key
+            )
         self._connection.execute("BEGIN IMMEDIATE")
         try:
             self._connection.execute(
@@ -332,23 +371,32 @@ class GraphMemoryStore:
                 """,
                 self._node_values(node),
             )
+            if node_embedding is not None:
+                self._upsert_embedding(node.id, model_key, node_embedding)
+            else:
+                self._connection.execute(
+                    "DELETE FROM memory_embeddings WHERE node_id = ?",
+                    (node.id,),
+                )
             self._connection.execute(
                 "DELETE FROM memory_edges WHERE from_node = ? OR to_node = ?",
                 (node.id, node.id),
             )
-            existing_rows = self._connection.execute(
-                "SELECT * FROM memory_nodes WHERE id <> ? ORDER BY rowid DESC LIMIT ?",
-                (node.id, self.MAX_EDGE_CANDIDATES),
-            ).fetchall()
-            for row in existing_rows:
-                previous = self._node_from_row(row)
-                for edge in self._derive_edges(previous, node):
+            for previous in existing_nodes:
+                for edge in self._derive_edges(
+                    previous,
+                    node,
+                    existing_embeddings.get(previous.id),
+                    node_embedding,
+                ):
                     self._insert_edge(edge)
         except Exception:
             self._connection.rollback()
             raise
         else:
             self._connection.commit()
+        if backfilled:
+            self._rebuild_semantic_edges()
         return node
 
     def save_edge(self, edge: MemoryEdge) -> MemoryEdge:
@@ -462,15 +510,41 @@ class GraphMemoryStore:
         if not isinstance(query, str):
             raise TypeError("query must be a string")
 
-        nodes = self.list_nodes()
-        nodes_by_id = {node.id: node for node in nodes}
-        query_tokens = _tokens(query)
-        phrase = query.strip().lower()
+        query_embedding = self._embed_text(query)
+        if query_embedding is None:
+            return []
+        model_key = self._embedder_key()
+        stale_nodes = self._nodes_missing_embeddings(model_key)
+        if stale_nodes:
+            _, backfilled = self._ensure_embeddings(stale_nodes, model_key)
+            if backfilled:
+                self._rebuild_semantic_edges()
+
+        embedding_rows = self._connection.execute(
+            "SELECT node_id, dim, vector FROM memory_embeddings WHERE model = ?",
+            (model_key,),
+        ).fetchall()
+        matched: dict[str, float] = {}
+        for row in embedding_rows:
+            vector = _unpack_vector(row["vector"], row["dim"])
+            if vector is None:
+                continue
+            similarity = _dot_similarity(query_embedding, vector)
+            if similarity >= VECTOR_RETRIEVAL_THRESHOLD:
+                matched[row["node_id"]] = similarity
+        if not matched:
+            return []
+        placeholders = ",".join("?" for _ in matched)
+        node_rows = self._connection.execute(
+            f"SELECT * FROM memory_nodes WHERE id IN ({placeholders}) ORDER BY rowid",
+            list(matched),
+        ).fetchall()
+        nodes_by_id: dict[str, MemoryNode] = {}
         scored: list[tuple[float, int, MemoryNode]] = []
-        for index, node in enumerate(nodes):
-            score = self._score_node(node, phrase, query_tokens)
-            if score > 0:
-                scored.append((score, index, node))
+        for index, row in enumerate(node_rows):
+            node = self._node_from_row(row)
+            nodes_by_id[node.id] = node
+            scored.append((matched.get(node.id, 0.0), index, node))
         scored.sort(key=lambda item: (-item[0], -item[2].importance, item[1]))
         if not scored:
             return []
@@ -482,21 +556,28 @@ class GraphMemoryStore:
             seed_nodes = [item[2] for item in scored[:limit]]
             scores_by_id = {item[2].id: item[0] for item in scored}
             order_by_id = {item[2].id: item[1] for item in scored}
+            next_order = len(scored)
             for seed in seed_nodes:
                 for edge in self.get_edges(seed.id):
+                    if edge.relation not in _EXPANDABLE_RELATIONS:
+                        continue
                     related_id = (
                         edge.to_node if edge.from_node == seed.id else edge.from_node
                     )
                     related = nodes_by_id.get(related_id)
                     if related is None:
-                        continue
+                        related = self.get_node(related_id)
+                        if related is None:
+                            continue
+                        nodes_by_id[related_id] = related
                     related_score = scores_by_id.get(related.id, 0.0)
                     related_score += edge.weight * 0.25
-                    candidates[related.id] = (
-                        related_score,
-                        order_by_id.get(related.id, len(nodes)),
-                        related,
-                    )
+                    order = order_by_id.get(related.id)
+                    if order is None:
+                        order = next_order
+                        next_order += 1
+                        order_by_id[related.id] = order
+                    candidates[related.id] = (related_score, order, related)
         ranked = sorted(
             candidates.values(),
             key=lambda item: (-item[0], -item[2].importance, item[1]),
@@ -524,9 +605,18 @@ class GraphMemoryStore:
             user = node.user_input.strip().replace("\n", " ")[:180]
             assistant = node.assistant_response.strip().replace("\n", " ")[:240]
             summary = node.summary.strip().replace("\n", " ")[:240]
-            part = f"[{node.id}] {summary}\nU: {user}\nA: {assistant}"
+            header = f"[{node.id}] {summary}"
+            facts = _fact_lines(node)
             separator = "\n\n" if parts else ""
-            if used + len(separator) + len(part) > max_chars:
+            full_part = "\n".join([header, *facts, f"U: {user}", f"A: {assistant}"])
+            if used + len(separator) + len(full_part) <= max_chars:
+                part = full_part
+            elif facts:
+                facts_part = "\n".join([header, *facts])
+                if used + len(separator) + len(facts_part) > max_chars:
+                    break
+                part = facts_part
+            else:
                 break
             parts.append(part)
             used += len(separator) + len(part)
@@ -559,154 +649,215 @@ class GraphMemoryStore:
     def search(self, query: str, limit: int = 5) -> list[str]:
         if limit <= 0:
             return []
-        needle = query.strip().lower()
         matches: list[str] = []
-        for node in self.list_nodes():
-            user = node.user_input.lower()
-            assistant = node.assistant_response.lower()
-            if needle and needle not in user and needle not in assistant:
-                continue
+        for node in self.retrieve(query, limit=limit):
             if node.user_input:
                 matches.append(f"user: {node.user_input}")
             if node.assistant_response:
                 matches.append(f"assistant: {node.assistant_response}")
-        return matches[-limit:]
-
-    def _score_node(
-        self,
-        node: MemoryNode,
-        phrase: str,
-        query_tokens: set[str],
-    ) -> float:
-        if not query_tokens:
-            return node.importance + node.confidence * 0.1
-        raw_tokens = _tokens(f"{node.user_input} {node.assistant_response}")
-        summary_tokens = _tokens(node.summary)
-        tag_tokens = _tokens(" ".join(node.tags))
-        bucket_tokens = _tokens(_bucket_text(node))
-        raw_hits = len(query_tokens & raw_tokens)
-        summary_hits = len(query_tokens & summary_tokens)
-        tag_hits = len(query_tokens & tag_tokens)
-        bucket_hits = len(query_tokens & bucket_tokens)
-        score = (
-            raw_hits
-            + summary_hits * 3.0
-            + tag_hits * 4.0
-            + bucket_hits * 2.0
-        )
-        if phrase and phrase in _node_text(node).lower():
-            score += 2.0
-        if score <= 0:
-            return 0.0
-        score += node.importance * 0.5 + node.confidence * 0.1
-        return score
+        return matches[:limit]
 
     def _derive_edges(
         self,
         previous: MemoryNode,
         current: MemoryNode,
+        previous_embedding: list[float] | None = None,
+        current_embedding: list[float] | None = None,
     ) -> list[MemoryEdge]:
         if previous.id == current.id:
             return []
-        previous_terms = _tokens(_node_text(previous))
-        current_terms = _tokens(_node_text(current))
-        shared_terms = _shared(previous_terms, current_terms) - _RELATION_NOISE
-        union = (previous_terms | current_terms) - _RELATION_NOISE
-        semantic_weight = len(shared_terms) / len(union) if union else 0.0
-        shared_tags = _shared(previous.tags, current.tags) - {"episode"}
+        if previous_embedding is None or current_embedding is None:
+            return []
+        similarity = _dot_similarity(previous_embedding, current_embedding)
+        if similarity < VECTOR_EDGE_THRESHOLD:
+            return []
+        return [
+            MemoryEdge(
+                from_node=previous.id,
+                to_node=current.id,
+                relation="semantic_similarity",
+                weight=min(1.0, max(0.1, similarity)),
+                reason=f"embedding cosine similarity {similarity:.3f}",
+            )
+        ]
+
+    def _embedder_key(self) -> str:
+        if self._embedder is None:
+            return ""
+        key = getattr(self._embedder, "model_key", None)
+        if isinstance(key, str) and key.strip():
+            return key.strip()
+        model = getattr(self._embedder, "model", None)
+        if isinstance(model, str) and model.strip():
+            return model.strip()
+        return "default"
+
+    def _embed_text(self, text: str) -> list[float] | None:
+        if self._embedder is None or not text.strip():
+            return None
+        try:
+            vectors = self._embedder.embed([text])
+        except Exception as exc:
+            logger.warning("Memory embedding request failed: %s", exc)
+            return None
+        if not isinstance(vectors, list) or not vectors:
+            return None
+        return _normalize_vector(vectors[0])
+
+    def _nodes_missing_embeddings(self, model_key: str) -> list[MemoryNode]:
+        rows = self._connection.execute(
+            """
+            SELECT n.* FROM memory_nodes AS n
+            LEFT JOIN memory_embeddings AS e
+                ON e.node_id = n.id AND e.model = ?
+            WHERE e.node_id IS NULL
+            ORDER BY n.rowid
+            """,
+            (model_key,),
+        ).fetchall()
+        return [self._node_from_row(row) for row in rows]
+
+    def _load_stored_embeddings(
+        self,
+        node_ids: list[str],
+    ) -> dict[str, tuple[str, int, Any]]:
+        stored: dict[str, tuple[str, int, Any]] = {}
+        for start in range(0, len(node_ids), 500):
+            chunk = node_ids[start : start + 500]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = self._connection.execute(
+                f"""
+                SELECT node_id, model, dim, vector
+                FROM memory_embeddings
+                WHERE node_id IN ({placeholders})
+                """,
+                chunk,
+            ).fetchall()
+            for row in rows:
+                stored[row["node_id"]] = (
+                    row["model"],
+                    row["dim"],
+                    row["vector"],
+                )
+        return stored
+
+    def _ensure_embeddings(
+        self,
+        nodes: list[MemoryNode],
+        model_key: str,
+    ) -> tuple[dict[str, list[float]], bool]:
+        if self._embedder is None or not nodes:
+            return {}, False
+        stored = self._load_stored_embeddings([node.id for node in nodes])
+        embeddings: dict[str, list[float]] = {}
+        missing: list[tuple[MemoryNode, str]] = []
+        for node in nodes:
+            entry = stored.get(node.id)
+            vector = None
+            if entry is not None and entry[0] == model_key:
+                vector = _unpack_vector(entry[2], entry[1])
+            if vector is not None:
+                embeddings[node.id] = vector
+                continue
+            text = _embedding_text(node)
+            if text:
+                missing.append((node, text))
+        if not missing:
+            return embeddings, False
+        backfilled = False
+        for start in range(0, len(missing), EMBEDDING_BATCH_SIZE):
+            chunk = missing[start : start + EMBEDDING_BATCH_SIZE]
+            texts = [text for _, text in chunk]
+            try:
+                vectors = self._embedder.embed(texts)
+            except Exception as exc:
+                logger.warning("Memory embedding request failed: %s", exc)
+                break
+            if not isinstance(vectors, list):
+                break
+            updated = False
+            for index, (node, _) in enumerate(chunk):
+                raw = vectors[index] if index < len(vectors) else None
+                vector = _normalize_vector(raw)
+                if vector is None:
+                    continue
+                embeddings[node.id] = vector
+                self._upsert_embedding(node.id, model_key, vector)
+                updated = True
+            if updated:
+                backfilled = True
+                self._connection.commit()
+        return embeddings, backfilled
+
+    def _upsert_embedding(
+        self,
+        node_id: str,
+        model_key: str,
+        vector: list[float],
+    ) -> None:
+        self._connection.execute(
+            """
+            INSERT INTO memory_embeddings (node_id, model, dim, vector, updated_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(node_id) DO UPDATE SET
+                model = excluded.model,
+                dim = excluded.dim,
+                vector = excluded.vector,
+                updated_at = excluded.updated_at
+            """,
+            (node_id, model_key, len(vector), _pack_vector(vector), _utc_now()),
+        )
+
+    def _rebuild_semantic_edges(self) -> None:
+        if self._embedder is None:
+            return
+        model_key = self._embedder_key()
+        rows = self._connection.execute(
+            "SELECT node_id, dim, vector FROM memory_embeddings WHERE model = ?",
+            (model_key,),
+        ).fetchall()
+        vectors: dict[str, list[float]] = {}
+        for row in rows:
+            vector = _unpack_vector(row["vector"], row["dim"])
+            if vector is not None:
+                vectors[row["node_id"]] = vector
+        ordered_ids = [
+            row["id"]
+            for row in self._connection.execute(
+                "SELECT id FROM memory_nodes ORDER BY rowid"
+            ).fetchall()
+            if row["id"] in vectors
+        ]
+        created_at = _utc_now()
         edges: list[MemoryEdge] = []
-
-        if semantic_weight >= 0.08 or shared_tags:
-            reason = "shared terms: " + ", ".join(sorted(shared_terms)[:8])
-            edges.append(
-                MemoryEdge(
-                    from_node=previous.id,
-                    to_node=current.id,
-                    relation="semantic_similarity",
-                    weight=min(1.0, max(0.1, semantic_weight * 2.0)),
-                    reason=reason,
+        for left_index, left_id in enumerate(ordered_ids):
+            left_vector = vectors[left_id]
+            for right_id in ordered_ids[left_index + 1 :]:
+                similarity = _dot_similarity(left_vector, vectors[right_id])
+                if similarity < VECTOR_EDGE_THRESHOLD:
+                    continue
+                edges.append(
+                    MemoryEdge(
+                        from_node=left_id,
+                        to_node=right_id,
+                        relation="semantic_similarity",
+                        weight=min(1.0, max(0.1, similarity)),
+                        reason=f"embedding cosine similarity {similarity:.3f}",
+                        created_at=created_at,
+                    )
                 )
+        self._connection.execute("BEGIN IMMEDIATE")
+        try:
+            self._connection.execute(
+                "DELETE FROM memory_edges WHERE relation = 'semantic_similarity'"
             )
-
-        project_shared = _shared(
-            _bucket_terms(previous, "project_memory"),
-            _bucket_terms(current, "project_memory"),
-        )
-        if project_shared:
-            edges.append(
-                MemoryEdge(
-                    from_node=previous.id,
-                    to_node=current.id,
-                    relation="same_project",
-                    weight=0.85,
-                    reason="shared project terms: " + ", ".join(sorted(project_shared)[:8]),
-                )
-            )
-
-        task_shared = _shared(
-            _bucket_terms(previous, "task_memory"),
-            _bucket_terms(current, "task_memory"),
-        )
-        if task_shared:
-            edges.append(
-                MemoryEdge(
-                    from_node=previous.id,
-                    to_node=current.id,
-                    relation="same_task",
-                    weight=0.85,
-                    reason="shared task terms: " + ", ".join(sorted(task_shared)[:8]),
-                )
-            )
-
-        preference_shared = _shared(
-            _bucket_terms(previous, "preference_memory"),
-            _bucket_terms(current, "preference_memory"),
-        )
-        if preference_shared:
-            edges.append(
-                MemoryEdge(
-                    from_node=previous.id,
-                    to_node=current.id,
-                    relation="preference_relation",
-                    weight=0.75,
-                    reason="shared preference terms: "
-                    + ", ".join(sorted(preference_shared)[:8]),
-                )
-            )
-
-        current_text = _node_text(current).lower()
-        related = bool(project_shared or task_shared or shared_terms)
-        if related and _contains_signal(current_text, _SUPPORT_TERMS):
-            edges.append(
-                MemoryEdge(
-                    from_node=previous.id,
-                    to_node=current.id,
-                    relation="support",
-                    weight=0.65,
-                    reason="current exchange contains a deterministic support signal",
-                )
-            )
-        if related and _contains_signal(current_text, _CONTRADICTION_TERMS):
-            edges.append(
-                MemoryEdge(
-                    from_node=previous.id,
-                    to_node=current.id,
-                    relation="contradiction",
-                    weight=0.7,
-                    reason="current exchange contains a deterministic contradiction signal",
-                )
-            )
-        if related and _contains_signal(current_text, _SUPERSESSION_TERMS):
-            edges.append(
-                MemoryEdge(
-                    from_node=previous.id,
-                    to_node=current.id,
-                    relation="supersession",
-                    weight=0.8,
-                    reason="current exchange contains a deterministic supersession signal",
-                )
-            )
-        return edges
+            for edge in edges:
+                self._insert_edge(edge)
+        except Exception:
+            self._connection.rollback()
+            raise
+        else:
+            self._connection.commit()
 
     def _insert_edge(self, edge: MemoryEdge) -> None:
         self._connection.execute(

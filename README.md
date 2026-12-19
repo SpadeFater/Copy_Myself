@@ -147,6 +147,8 @@ load_memory -> classify_intent -> select_tool -> run_tool -> create_response -> 
 
 记忆实现位于 `memory/`，运行时 SQLite 数据默认写入 `memoryGraphData/memory_graph.sqlite3`。运行数据与 Python 包分离，便于替换记忆存储而不影响 Agent 编排。
 
+记忆的语义边与召回默认使用本地向量模型 `bge-small-zh-v1.5-int8`（ONNX int8，512 维），模型文件放在项目或发布目录的 `models/bge-small-zh-v1.5-int8/`（需要 `model.onnx` 与 `tokenizer.json`）。可用 `COPY_MYSELF_EMBEDDING_MODEL_DIR` 指定模型目录；在 GUI“设置 -> 模型 -> 向量来源”可切换为远程 OpenAI 兼容 embeddings 接口，或用 `COPY_MYSELF_EMBEDDING_BACKEND=local|remote` 覆盖。模型文件较大，不提交进 git，发布时与 exe 一并分发即可。
+
 ## Configure models and MCP.
 
 模型供应商配置默认存放在 `~/.copy_myself/models.json`，外部 MCP 服务配置默认存放在 `~/.copy_myself/mcp_services.json`。可通过环境变量改用其他目录或文件：
